@@ -158,14 +158,15 @@ fn render_block(b: &EntriesBlock, ctx: RenderCtx) -> Element {
     }
 }
 
-/// "**Name.** first paragraph" followed by any remaining entries. Only
-/// possible when the first entry is plain text; anything else (a list, a
-/// table) can't join a `<p>` and sits below the name on its own.
+/// "**Name.** first paragraph" followed by any remaining entries, spaced
+/// like paragraphs everywhere else. Only possible when the first entry is
+/// plain text; anything else (a list, a table) can't join a `<p>` and sits
+/// below the name on its own.
 pub fn render_lead_in_block(name: Option<&str>, entries: &[Entry], ctx: RenderCtx) -> Element {
     match (name, entries.split_first()) {
         (Some(name), Some((Entry::String(s), rest))) => rsx! {
             div { class: "mb-1.5",
-                p { class: "leading-snug",
+                p { class: "mb-1.5 leading-snug",
                     strong { class: "font-semibold", {render_inline(&lead_in(name), ctx)} }
                     " "
                     {render_inline(s, ctx)}
