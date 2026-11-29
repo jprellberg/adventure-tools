@@ -292,7 +292,11 @@ fn SearchHeader() -> Element {
                                     class: "h-8 w-8 rounded-full text-lg leading-none text-gray-400 hover:text-gray-600",
                                     title: "Clear search",
                                     aria_label: "Clear search",
-                                    onclick: move |_| clear(),
+                                    onclick: move |_| {
+                                        clear();
+                                        // The click took the focus; typing goes on in the search bar.
+                                        document::eval("document.getElementById('search-input')?.focus();");
+                                    },
                                     "✕"
                                 }
                             }
