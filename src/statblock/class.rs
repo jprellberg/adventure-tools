@@ -184,11 +184,11 @@ fn proficiency_lines(p: &Map<String, Value>) -> Vec<(&'static str, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    let tools = p
-        .get("toolProficiencies")
-        .map(crate::statblock::meta::proficiency_text)
+    // The prose list links the tools; the structured grants are a fallback.
+    let tools = Some(strings_at(p, "tools").join(", "))
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| strings_at(p, "tools").join(", "));
+        .or_else(|| p.get("toolProficiencies").map(crate::statblock::meta::proficiency_text))
+        .unwrap_or_default();
     let skills = p.get("skills").map(skill_grants).unwrap_or_default();
     vec![
         ("Armor:", capitalize(&armor.join(", "))),
@@ -305,7 +305,7 @@ fn progressions(extra: &Map<String, Value>, ctx: RenderCtx) -> Element {
         ("preparedSpellsChange", "Prepared spells change"),
     ] {
         if let Some(v) = extra.get(key) {
-            lines.push((format!("{label}:"), describe(v)));
+            lines.push((format!("{label}:"), formula_text(&describe(v))));
         }
     }
     rsx! {
@@ -313,6 +313,32 @@ fn progressions(extra: &Map<String, Value>, ctx: RenderCtx) -> Element {
             {prop_line(&label, &text, ctx)}
         }
     }
+}
+
+/// A 5etools formula such as `<$level$> / 2 + <$int_mod$>` in words:
+/// "half your level (round down) + your Intelligence modifier (minimum 1)". When prepared
+/// spells change ("restLong") is spelled out too.
+fn formula_text(formula: &str) -> String {
+    match formula {
+        "restLong" => return "after a long rest".to_string(),
+        "level" => return "on gaining a level".to_string(),
+        _ if !formula.contains("<$") => return humanize_key(formula),
+        _ => {}
+    }
+    let mut text = formula
+        .replace("<$level$> / 2", "half your level (round down)")
+        .replace("<$level$>", "your level");
+    for (ability, name) in [
+        ("str", "Strength"),
+        ("dex", "Dexterity"),
+        ("con", "Constitution"),
+        ("int", "Intelligence"),
+        ("wis", "Wisdom"),
+        ("cha", "Charisma"),
+    ] {
+        text = text.replace(&format!("<${ability}_mod$>"), &format!("your {name} modifier"));
+    }
+    format!("{text} (minimum 1)")
 }
 
 fn starting_equipment(eq: &Map<String, Value>, ctx: RenderCtx) -> Element {

@@ -79,6 +79,11 @@ pub fn proficiency_text(v: &Value) -> String {
                     ("anyStandard" | "anyExotic" | "anyRare", Value::Number(n)) => {
                         parts.push(format!("{n} {} language", key.trim_start_matches("any").to_lowercase()));
                     }
+                    ("anyArtisansTool", Value::Number(n)) => parts.push(format!("{n} artisan's tool of your choice")),
+                    (_, Value::Number(n)) if key.starts_with("any") => {
+                        let what = humanize_key(key.trim_start_matches("any")).to_lowercase();
+                        parts.push(format!("{n} {what} of your choice"));
+                    }
                     (_, Value::Bool(true)) => parts.push(title_case(&key.replace('|', " "))),
                     (_, Value::Number(n)) => parts.push(format!("{} {n}", title_case(key))),
                     _ => {}
