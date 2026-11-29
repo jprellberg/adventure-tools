@@ -44,11 +44,57 @@ pub fn RootLayout() -> Element {
     follow_route();
 
     rsx! {
+        PageTitle {}
         div { class: "min-h-screen bg-white",
             SearchHeader {}
             main { class: "px-4 pb-4 pt-20", Outlet::<Route> {} }
             HoverPopupOverlay {}
         }
+    }
+}
+
+/// The browser tab's title, naming what the page shows: the entity or book
+/// of the detail view, the query and the filters set for the search
+/// results, the pins or the sources; each followed by the app's name.
+#[component]
+fn PageTitle() -> Element {
+    let route = use_route::<Route>();
+    let library = use_context::<LibrarySignal>();
+    let filters = use_context::<Signal<Filters>>();
+    let pins = use_context::<Pins>();
+    let lib = library.read().clone();
+    let page = match &route {
+        Route::Home {} | Route::Pins { .. } => match pins.list.read().len() {
+            0 => "Pins".to_string(),
+            n => format!("Pins ({n})"),
+        },
+        Route::Search { query } => {
+            let mut parts: Vec<String> = Vec::new();
+            if !query.0.trim().is_empty() {
+                parts.push(format!("“{}”", query.0.trim()));
+            }
+            if let Some(lib) = &lib {
+                parts.extend(filters.read().summary(&lib.search_index));
+            }
+            if parts.is_empty() {
+                "Search".to_string()
+            } else {
+                format!("Search: {}", parts.join(" · "))
+            }
+        }
+        Route::EntityDetail { detail } => match &detail.0 {
+            Some(target) => format!("{} ({})", target.name, target.source),
+            None => "Entity".to_string(),
+        },
+        Route::Book { source, .. } => lib
+            .as_ref()
+            .and_then(|lib| lib.book(source))
+            .map_or_else(|| source.clone(), |book| book.name.clone()),
+        Route::Sources {} => "Sources".to_string(),
+        Route::NotFound { .. } => "Not found".to_string(),
+    };
+    rsx! {
+        document::Title { "{page} – adventure-tools" }
     }
 }
 

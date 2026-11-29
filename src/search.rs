@@ -376,6 +376,44 @@ impl Filters {
             EntityKind::all().collect()
         };
     }
+
+    /// What the filters set beyond their default, in a few words each: the
+    /// kinds switched on (up to three, else how many), each range ("Level
+    /// 1–2", "CR ≤ 1/2") and the selected facet values.
+    pub fn summary(&self, index: &SearchIndex) -> Vec<String> {
+        let mut parts = Vec::new();
+        if !self.kinds_default() {
+            let shown: Vec<&str> = EntityKind::all()
+                .filter(|k| self.kind_shown(*k))
+                .map(|k| k.label())
+                .collect();
+            parts.push(match shown.len() {
+                0 => "no kinds".to_string(),
+                1..=3 => shown.join(", "),
+                n => format!("{n} kinds"),
+            });
+        }
+        for (scale, [min, max]) in &self.ranges {
+            let label = |value: f64| {
+                index
+                    .scale_steps(*scale)
+                    .iter()
+                    .find(|(_, v)| *v == value)
+                    .map_or_else(|| value.to_string(), |(label, _)| label.to_string())
+            };
+            parts.push(match (min, max) {
+                (Some(a), Some(b)) if a == b => format!("{} {}", scale.label(), label(*a)),
+                (Some(a), Some(b)) => format!("{} {}–{}", scale.label(), label(*a), label(*b)),
+                (Some(a), None) => format!("{} ≥ {}", scale.label(), label(*a)),
+                (None, Some(b)) => format!("{} ≤ {}", scale.label(), label(*b)),
+                (None, None) => continue,
+            });
+        }
+        for values in self.facets.values() {
+            parts.push(values.iter().map(|v| &**v).collect::<Vec<_>>().join(", "));
+        }
+        parts
+    }
 }
 
 /// One entity's searchable text, lowercased.
