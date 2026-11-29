@@ -38,16 +38,31 @@ fn follow_route() {
     }));
 }
 
+/// The page: the header, and below it the route's view - or, until there
+/// is a library to show it from, what loading the library is doing (the
+/// header works meanwhile, and what is typed into it is searched for once
+/// the library is there).
 #[component]
 pub fn RootLayout() -> Element {
     crate::viewport::provide_viewport();
     follow_route();
+    let library = use_context::<LibrarySignal>();
+    let progress = use_context::<crate::LoadProgress>().0;
 
     rsx! {
         PageTitle {}
         div { class: "min-h-screen bg-white",
             SearchHeader {}
-            main { class: "px-4 pb-4 pt-20", Outlet::<Route> {} }
+            main { class: "px-4 pb-4 pt-20",
+                if library.read().is_some() {
+                    Outlet::<Route> {}
+                } else {
+                    div { class: "mt-32 flex flex-col items-center gap-3 text-center text-sm text-gray-500",
+                        div { class: "h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-600" }
+                        "{progress}"
+                    }
+                }
+            }
             HoverPopupOverlay {}
         }
     }

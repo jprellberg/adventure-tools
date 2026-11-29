@@ -19,7 +19,7 @@ pub const STORE_FILES: &str = "files";
 /// per-file blob shas under `"file_shas"`, the key of the cached library
 /// under `"snapshot_key"`, and the pins (see `crate::pins`) under `"pins"`.
 pub const STORE_META: &str = "meta";
-/// The serialized parsed library (see `super::snapshot`), under key `"library"`.
+/// The serialized parsed library (see `super::snapshot`), one part per key.
 pub const STORE_SNAPSHOT: &str = "snapshot";
 
 /// Opens (creating/upgrading as needed) the app's single IndexedDB database.
@@ -73,12 +73,40 @@ pub async fn put(store: &str, key: &str, value: &str) -> Result<(), String> {
     put_raw(store, key, &JsValue::from_str(value)).await
 }
 
-pub async fn get_bytes(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
-    Ok(get_raw(store, key).await?.map(|v| Uint8Array::new(&v).to_vec()))
+/// Replaces everything in `store` with the given byte values, in one
+/// transaction.
+pub async fn replace_all_bytes(store: &str, values: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    let db = open().await?;
+    let tx = db
+        .transaction(&[store], TransactionMode::ReadWrite)
+        .map_err(|e| e.to_string())?;
+    let s = tx.store(store).map_err(|e| e.to_string())?;
+    s.clear().await.map_err(|e| e.to_string())?;
+    for (key, value) in &values {
+        s.put(&Uint8Array::from(value.as_slice()), Some(&JsValue::from_str(key)))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tx.done().await.map_err(|e| e.to_string())?;
+    db.close();
+    Ok(())
 }
 
-pub async fn put_bytes(store: &str, key: &str, value: &[u8]) -> Result<(), String> {
-    put_raw(store, key, &Uint8Array::from(value)).await
+/// Every byte entry of `store` with its key, in key order, read in one
+/// transaction.
+pub async fn get_all_bytes(store: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let db = open().await?;
+    let tx = db
+        .transaction(&[store], TransactionMode::ReadOnly)
+        .map_err(|e| e.to_string())?;
+    let s = tx.store(store).map_err(|e| e.to_string())?;
+    let pairs = s.scan(None, None, None, None).await.map_err(|e| e.to_string())?;
+    tx.done().await.map_err(|e| e.to_string())?;
+    db.close();
+    Ok(pairs
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.as_string()?, Uint8Array::new(&v).to_vec())))
+        .collect())
 }
 
 /// Every string entry of `store`, read in one transaction.

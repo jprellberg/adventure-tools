@@ -782,9 +782,21 @@ fn snapshot_round_trips_the_library() {
     use crate::data::snapshot;
 
     let original = library();
-    let bytes = snapshot::encode(original).expect("library serializes");
-    let restored = snapshot::decode(&bytes).expect("snapshot deserializes");
-    println!("snapshot: {} MB", bytes.len() / 1_000_000);
+    let encoded: Vec<Vec<u8>> = snapshot::parts(original)
+        .iter()
+        .map(|part| snapshot::encode(part).expect("part serializes"))
+        .collect();
+    let restored = crate::data::Library::from_parts(
+        encoded
+            .iter()
+            .map(|bytes| snapshot::decode(bytes).expect("part deserializes")),
+    )
+    .indexed();
+    println!(
+        "snapshot: {} parts, {} MB",
+        encoded.len(),
+        encoded.iter().map(Vec::len).sum::<usize>() / 1_000_000
+    );
 
     for kind in EntityKind::all() {
         let before: Vec<Value> = original.entities_of(kind).map(|e| entity_json(&e)).collect();

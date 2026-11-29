@@ -77,15 +77,35 @@ pub struct EntityTarget {
 #[derive(Clone, Copy, PartialEq)]
 pub struct HoverSignal(pub Signal<Option<(EntityTarget, f64, f64)>>);
 
+/// What the first load of the library is doing, shown in place of the
+/// page's content until there is a library to show.
+#[derive(Clone, Copy, PartialEq)]
+pub struct LoadProgress(pub Signal<String>);
+
+/// The kind of entity the address the app was opened at shows, if any (a
+/// direct link to an entity or a book), whose parts of the library are
+/// loaded first.
+fn linked_kind() -> Option<EntityKind> {
+    let path = js_sys::eval("location.pathname").ok()?.as_string()?;
+    if path.contains("/books/") {
+        return Some(EntityKind::Books);
+    }
+    let (_, rest) = path.split_once("/entities/")?;
+    rest.split('/').next()?.parse().ok()
+}
+
 #[component]
 fn App() -> Element {
     let mut library = use_signal(|| None::<Rc<Library>>);
     let mut load_error = use_signal(|| None::<String>);
     let progress = use_signal(|| "Starting…".to_string());
-    let mut loading = use_signal(|| true);
+    // Only an update hides the page behind the loading screen; the first
+    // load shows the page with a notice in place of its content.
+    let mut loading = use_signal(|| false);
     let mut update_available = use_signal(|| UpdateAvailable(false));
 
     use_context_provider(|| library);
+    use_context_provider(|| LoadProgress(progress));
     let pins = pins::Pins::provide();
     use_context_provider(|| SearchInput(Signal::new(String::new())));
     use_context_provider(|| update_available);
@@ -124,7 +144,7 @@ fn App() -> Element {
                 }
                 Reload::Homebrew => {
                     homebrew_load.busy.set(true);
-                    match data::load_library(homebrew(), homebrew_load.progress).await {
+                    match data::load_library(homebrew(), homebrew_load.progress, None, |_| {}).await {
                         Ok(lib) => {
                             library.set(Some(Rc::new(lib)));
                             homebrew_load.progress.set(String::new());
@@ -144,17 +164,16 @@ fn App() -> Element {
             sources.set(selection);
         }
         selection_loaded.set(true);
-        match data::load_library(homebrew(), progress).await {
-            Ok(lib) => {
-                library.set(Some(Rc::new(lib)));
-            }
+        // A direct link's page shows as soon as the parts it needs are
+        // loaded, and again with the whole library.
+        let publish = move |lib: Library| library.set(Some(Rc::new(lib)));
+        match data::load_library(homebrew(), progress, linked_kind(), publish).await {
+            Ok(lib) => library.set(Some(Rc::new(lib))),
             Err(e) => {
                 load_error.set(Some(e));
-                loading.set(false);
                 return;
             }
         }
-        loading.set(false);
         if let Ok(true) = data::update_available().await {
             update_available.set(UpdateAvailable(true));
         }

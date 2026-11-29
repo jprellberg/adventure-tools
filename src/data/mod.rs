@@ -23,8 +23,8 @@ use crate::pins::PinId;
 use crate::search::SearchIndex;
 
 /// The full parsed reference library: every source found in the cached
-/// `data/` tree, read-only.
-#[derive(Clone, Serialize, Deserialize)]
+/// `data/` tree, read-only. It is cached as [`snapshot::Part`]s.
+#[derive(Clone, Default)]
 pub struct Library {
     pub monsters: Vec<Monster>,
     pub spells: Vec<Spell>,
@@ -50,15 +50,12 @@ pub struct Library {
     pub book_files: HashMap<String, String>,
     /// Every source of the homebrew repository, enabled or not; stored apart
     /// from the library.
-    #[serde(skip)]
     pub homebrew: Vec<homebrew::HomebrewSource>,
     /// Derived from the entities above, so it is rebuilt rather than
     /// stored (see [`Library::indexed`]).
-    #[serde(skip)]
     pub search_index: SearchIndex,
     /// Where each pinnable entity is, by its pin id; rebuilt like the search
     /// index.
-    #[serde(skip)]
     pin_index: HashMap<PinId, (EntityKind, usize)>,
 }
 
@@ -176,6 +173,35 @@ impl<'a> EntityRef<'a> {
 }
 
 impl Library {
+    /// The library holding the entities of `parts` (not yet indexed).
+    pub fn from_parts(parts: impl IntoIterator<Item = snapshot::Part>) -> Self {
+        use snapshot::Part;
+        let mut library = Library::default();
+        for part in parts {
+            match part {
+                Part::Monsters(v) => library.monsters.extend(v),
+                Part::Spells(v) => library.spells.extend(v),
+                Part::Items(v) => library.items.extend(v),
+                Part::ItemTypes(v) => library.item_types.extend(v),
+                Part::Classes(v) => library.classes.extend(v),
+                Part::ClassFeatures(v) => library.class_features.extend(v),
+                Part::SubclassFeatures(v) => library.subclass_features.extend(v),
+                Part::Races(v) => library.races.extend(v),
+                Part::Backgrounds(v) => library.backgrounds.extend(v),
+                Part::Feats(v) => library.feats.extend(v),
+                Part::Conditions(v) => library.conditions.extend(v),
+                Part::Objects(v) => library.objects.extend(v),
+                Part::Actions(v) => library.actions.extend(v),
+                Part::Hazards(v) => library.hazards.extend(v),
+                Part::Other(kind, v) => library.other.entry(kind).or_default().extend(v),
+                Part::SpellLookup(v) => library.spell_lookup.extend(v),
+                Part::Books(v) => library.books.extend(v),
+                Part::BookFiles(v) => library.book_files.extend(v),
+            }
+        }
+        library
+    }
+
     /// Builds the search and pin indexes; every constructor of a usable
     /// library (parsing, decoding a snapshot) ends with this.
     pub fn indexed(mut self) -> Self {
@@ -347,9 +373,17 @@ pub async fn update_available() -> Result<bool, String> {
 /// homebrew index first, and downloads the homebrew files that are missing
 /// (reporting progress); then loads the cached library snapshot, preparing
 /// (parsing and saving) it first when there is none for this data, homebrew
-/// and build. It doesn't check for updates - that's a separate, explicit
-/// action (see [`update_available`] and [`resync_and_reload`]).
-pub async fn load_library(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
+/// and build. With `first`, the parts of the snapshot a page showing an
+/// entity of that kind needs are decoded first and handed to `publish` as
+/// a library of their own (see [`snapshot::load`]). It doesn't check for
+/// updates - that's a separate, explicit action (see [`update_available`]
+/// and [`resync_and_reload`]).
+pub async fn load_library(
+    enabled: BTreeSet<String>,
+    mut progress: Signal<String>,
+    first: Option<EntityKind>,
+    publish: impl FnMut(Library),
+) -> Result<Library, String> {
     let stored = sync::stored_sha().await?;
     let sha = match stored {
         Some(sha) if sync::cached_file_count().await? > 0 => sha,
@@ -367,7 +401,7 @@ pub async fn load_library(enabled: BTreeSet<String>, mut progress: Signal<String
             homebrew::sync_index().await?
         }
     };
-    finish_loading(&sha, index, enabled, progress).await
+    finish_loading(&sha, index, enabled, progress, first, publish).await
 }
 
 /// Downloads what changed in the latest `data/` tree, the homebrew index and
@@ -379,17 +413,19 @@ pub async fn resync_and_reload(enabled: BTreeSet<String>, mut progress: Signal<S
     sync::sync_files(&sha, progress).await?;
     progress.set("Fetching the homebrew index...".to_string());
     let index = homebrew::sync_index().await?;
-    finish_loading(&sha, index, enabled, progress).await
+    finish_loading(&sha, index, enabled, progress, None, |_| {}).await
 }
 
 /// Brings the homebrew files in line with `enabled`, then loads the
-/// library's snapshot, or prepares it when there is none for this data,
-/// homebrew and build.
+/// library's snapshot (see [`load_library`] for `first` and `publish`), or
+/// prepares it when there is none for this data, homebrew and build.
 async fn finish_loading(
     sha: &str,
     index: Vec<homebrew::HomebrewSource>,
     enabled: BTreeSet<String>,
     mut progress: Signal<String>,
+    first: Option<EntityKind>,
+    mut publish: impl FnMut(Library),
 ) -> Result<Library, String> {
     homebrew::sync_files(&index, &enabled, progress).await?;
     let mut hasher = DefaultHasher::new();
@@ -399,7 +435,11 @@ async fn finish_loading(
     files.hash(&mut hasher);
     let key = format!("{sha}:{:x}", hasher.finish());
     progress.set("Loading library...".to_string());
-    let mut library = match snapshot::load(&key).await? {
+    let early = |mut library: Library| {
+        library.homebrew = index.clone();
+        publish(library);
+    };
+    let mut library = match snapshot::load(&key, first, early).await? {
         Some(library) => library,
         None => {
             let library = loader::parse_library(enabled, progress).await?;
