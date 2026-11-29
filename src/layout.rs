@@ -165,18 +165,21 @@ fn SearchHeader() -> Element {
         }
     };
 
-    let filters = use_context::<Signal<Filters>>();
-    let dots_state = if filters_open() {
-        "bg-gray-100 text-gray-900"
-    } else if !filters.read().is_default() {
-        // Something is filtered out.
-        "bg-amber-100 text-amber-800 hover:bg-amber-200"
-    } else {
-        "text-gray-400 hover:text-gray-600"
+    let mut filters = use_context::<Signal<Filters>>();
+    // While something is filtered out, the filter button is tinted amber,
+    // open or not, and joined by a button resetting every filter.
+    let filtered = !filters.read().is_default();
+    let dots_state = match (filters_open(), filtered) {
+        (true, true) => "bg-amber-200 text-amber-900",
+        (true, false) => "bg-gray-100 text-gray-900",
+        (false, true) => "text-amber-800 hover:bg-amber-200",
+        (false, false) => "text-gray-400 hover:text-gray-600",
     };
+    let in_results = view == Some(View::Results);
     // The search field leaves room for the buttons inside it at its end.
-    let inner_buttons = usize::from(!search_input.read().is_empty()) + usize::from(view == Some(View::Results));
-    let input_padding = ["pr-4", "pr-10", "pr-[4.5rem]"][inner_buttons];
+    let inner_buttons =
+        usize::from(!search_input.read().is_empty()) + usize::from(in_results) + usize::from(in_results && filtered);
+    let input_padding = ["pr-4", "pr-10", "pr-[4.5rem]", "pr-[6.25rem]"][inner_buttons];
 
     // While the filter menu is open the header only frames the menu, so the
     // page stays visible (dimmed by the backdrop) on either side of it.
@@ -291,7 +294,9 @@ fn SearchHeader() -> Element {
                             },
                         }
                         // The clear button and, in the search results, the
-                        // filter button sit inside the search field's end.
+                        // filter button (with the reset button joined to its
+                        // left while something is filtered out) sit inside
+                        // the search field's end.
                         div { class: "absolute inset-y-0 right-1 flex items-center gap-0.5",
                             if !search_input.read().is_empty() {
                                 button {
@@ -306,14 +311,44 @@ fn SearchHeader() -> Element {
                                     "✕"
                                 }
                             }
-                            if view == Some(View::Results) {
-                                button {
-                                    class: "h-7 w-7 rounded-full text-lg leading-none {dots_state}",
-                                    title: "Filters",
-                                    aria_label: "Filters",
-                                    aria_expanded: filters_open(),
-                                    onclick: move |_| filters_open.set(!filters_open()),
-                                    "⋮"
+                            if in_results {
+                                div {
+                                    class: "flex h-7 overflow-hidden rounded-full",
+                                    class: if filtered { "bg-amber-100" },
+                                    if filtered {
+                                        button {
+                                            class: "flex w-7 items-center justify-center text-amber-800 hover:bg-amber-200",
+                                            title: "Reset all filters",
+                                            aria_label: "Reset all filters",
+                                            onclick: move |_| filters.set(Filters::default()),
+                                            // A funnel with a cross: clear the filters.
+                                            svg {
+                                                class: "h-3.5 w-3.5",
+                                                view_box: "0 0 24 24",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "2",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                path { d: "M13 3H2l8 9.5V19l4 2v-8.5l1-1.2M22 3l-5 5M17 3l5 5" }
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        class: "flex w-7 items-center justify-center rounded-full {dots_state}",
+                                        title: "Filters",
+                                        aria_label: "Filters",
+                                        aria_expanded: filters_open(),
+                                        onclick: move |_| filters_open.set(!filters_open()),
+                                        svg {
+                                            class: "h-4 w-4",
+                                            view_box: "0 0 24 24",
+                                            fill: "currentColor",
+                                            circle { cx: "12", cy: "5", r: "1.75" }
+                                            circle { cx: "12", cy: "12", r: "1.75" }
+                                            circle { cx: "12", cy: "19", r: "1.75" }
+                                        }
+                                    }
                                 }
                             }
                         }
