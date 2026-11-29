@@ -120,7 +120,7 @@ fn render_tag(name: &str, args: &[String], ctx: RenderCtx) -> Element {
             rsx! { span { class: "font-semibold", "{display}" } }
         }
         "scaledice" | "scaledamage" => {
-            let display = opt_arg(args, 3).or_else(|| opt_arg(args, 0)).unwrap_or("");
+            let display = opt_arg(args, 3).or_else(|| opt_arg(args, 2)).unwrap_or("");
             rsx! { span { class: "font-semibold", "{display}" } }
         }
         "ability" => {
