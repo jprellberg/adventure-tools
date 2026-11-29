@@ -5,7 +5,7 @@
 
 use dioxus::prelude::*;
 
-use crate::data::{is_base_source, Library};
+use crate::data::{is_base_source, EntityRef, Library};
 use crate::pins::Pins;
 use crate::render::RenderCtx;
 use crate::routes::{EntityKind, Route};
@@ -132,11 +132,12 @@ impl CardSize {
     }
 }
 
-/// A search result reduced to one line - the title and its tags, with the
-/// pin toggle right-aligned - for
-/// single-column windows, where full cards would leave next to nothing of
-/// the result list visible (especially with the on-screen keyboard open).
-/// Clicking the title opens the entity like a card's title does.
+/// An entity reduced to one line - the title (followed by a spell's level
+/// and school or a monster's challenge rating) and its tags, with the pin toggle right-aligned - for single-column
+/// windows, where full cards would leave next to nothing of the result
+/// list visible (especially with the on-screen keyboard open), and long
+/// result lists. Clicking the title opens the entity like a card's title
+/// does.
 #[component]
 pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
     let library = use_context::<LibrarySignal>();
@@ -149,6 +150,15 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
         return rsx! {};
     };
     let (source, name) = (entity.source().to_string(), entity.name().to_string());
+    let subtitle = match &entity {
+        EntityRef::Spell(spell) => Some(crate::statblock::format_level_school(spell)),
+        EntityRef::Monster(monster) => monster
+            .cr
+            .as_ref()
+            .and_then(crate::statblock::format::cr_string)
+            .map(|cr| format!("CR {cr}")),
+        _ => None,
+    };
     let ctx = RenderCtx::new(&lib, hover);
     let pinned = pins.is_pinned(kind, &source, &name);
     let toggle = {
@@ -160,6 +170,9 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
         div { class: "flex items-center gap-2 py-0.5",
             div { class: "min-w-0 flex-1 text-base font-bold leading-tight",
                 {title_link(kind, &source, &name, ctx)}
+                if let Some(subtitle) = subtitle {
+                    span { class: "ml-2 text-sm font-normal text-gray-600", "{subtitle}" }
+                }
                 {kind_source_tags(kind, &source, &lib)}
             }
             button {

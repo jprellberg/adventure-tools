@@ -20,6 +20,7 @@ use crate::routes::EntityKind;
 use crate::statblock::format::{i64_at, str_at};
 
 pub use monster::render_monster_body;
+pub use spell::format_level_school;
 
 /// A `Label text` line whose text may contain `{@tag}` markup; renders
 /// nothing for an empty text.

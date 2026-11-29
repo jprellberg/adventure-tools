@@ -43,7 +43,7 @@ fn is_2024(source: &str) -> bool {
 
 /// "3rd-level evocation (ritual)" - or the 2024 "Level 3 Evocation" form for
 /// the 2024 rules.
-fn format_level_school(s: &Spell) -> String {
+pub fn format_level_school(s: &Spell) -> String {
     let school = s.school.as_deref().map(school_name).unwrap_or("");
     let ritual = s
         .extra
