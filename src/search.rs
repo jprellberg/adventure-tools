@@ -328,6 +328,16 @@ impl Filters {
         };
     }
 
+    /// The lowercased codes of the sources switched off.
+    pub fn hidden_sources(&self) -> impl Iterator<Item = &str> {
+        self.hidden_sources.iter().map(|s| &**s)
+    }
+
+    /// Switches off exactly the given (lowercased) sources.
+    pub fn set_hidden_sources(&mut self, sources: impl IntoIterator<Item = String>) {
+        self.hidden_sources = sources.into_iter().map(Box::from).collect();
+    }
+
     pub fn set_all_sources(&mut self, shown: bool, sources: &[Box<str>]) {
         self.hidden_sources = if shown {
             HashSet::new()

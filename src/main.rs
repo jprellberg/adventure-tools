@@ -9,6 +9,7 @@ mod pins;
 mod render;
 mod routes;
 mod search;
+mod sources;
 mod statblock;
 mod state;
 mod tags;
@@ -32,9 +33,18 @@ fn main() {
 #[derive(Clone, Copy, PartialEq)]
 pub struct UpdateAvailable(pub bool);
 
-/// Sends a message to request a full resync + reparse of the library (the
-/// action behind the update icon button).
-pub type ResyncRequest = Coroutine<()>;
+/// What a [`ReloadRequest`] loads the library again for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reload {
+    /// Downloads every update (the action behind the update icon button).
+    Update,
+    /// Downloads and loads the enabled homebrew sources, after the
+    /// selection changed.
+    Homebrew,
+}
+
+/// Sends a message to load the library again, showing the loading screen.
+pub type ReloadRequest = Coroutine<Reload>;
 
 /// The search bar's raw text, updated on every keystroke so the input
 /// itself never lags behind typing.
@@ -83,27 +93,54 @@ fn App() -> Element {
     use_context_provider(|| LastDetail(Signal::new(None)));
     use_context_provider(|| update_available);
     use_context_provider(|| HoverSignal(Signal::new(None)));
-    use_context_provider(|| Signal::new(Use2024Rules(true)));
-    use_context_provider(|| Signal::new(search::Filters::default()));
+    let mut rules = use_context_provider(|| Signal::new(Use2024Rules(true)));
+    let mut filters = use_context_provider(|| Signal::new(search::Filters::default()));
+    let mut homebrew = use_context_provider(|| sources::EnabledHomebrew(Signal::new(Default::default()))).0;
 
-    let resync: ResyncRequest = use_coroutine(move |mut rx: UnboundedReceiver<()>| async move {
-        while rx.next().await.is_some() {
+    // Stores the source selection whenever it changes, once the stored one
+    // is loaded.
+    let mut selection_loaded = use_signal(|| false);
+    use_effect(move || {
+        let selection = sources::Selection {
+            use_2024: rules().0,
+            hidden: filters.read().hidden_sources().map(str::to_string).collect(),
+            homebrew: homebrew(),
+        };
+        if selection_loaded() {
+            spawn(async move { sources::save(&selection).await });
+        }
+    });
+
+    let reload: ReloadRequest = use_coroutine(move |mut rx: UnboundedReceiver<Reload>| async move {
+        while let Some(reason) = rx.next().await {
             loading.set(true);
-            match data::resync_and_reload(progress).await {
+            let result = match reason {
+                Reload::Update => data::resync_and_reload(homebrew(), progress).await,
+                Reload::Homebrew => data::load_library(homebrew(), progress).await,
+            };
+            match result {
                 Ok(lib) => {
                     library.set(Some(Rc::new(lib)));
-                    update_available.set(UpdateAvailable(false));
+                    if reason == Reload::Update {
+                        update_available.set(UpdateAvailable(false));
+                    }
                 }
                 Err(e) => load_error.set(Some(e)),
             }
             loading.set(false);
         }
     });
-    use_context_provider(|| resync);
+    use_context_provider(|| reload);
 
     use_future(move || async move {
         pins.load().await;
-        match data::load_library(progress).await {
+        if let Some(selection) = sources::load().await {
+            rules.set(Use2024Rules(selection.use_2024));
+            filters.write().set_hidden_sources(selection.hidden);
+            homebrew.set(selection.homebrew);
+        }
+        selection_loaded.set(true);
+        match data::load_library(homebrew(), progress).await {
             Ok(lib) => {
                 library.set(Some(Rc::new(lib)));
             }

@@ -64,15 +64,17 @@ fn book_route(source: &str, path: &[usize]) -> Route {
 pub fn BookPage(source: String, section: Vec<String>) -> Element {
     let library = use_context::<LibrarySignal>();
     let hover = use_context::<HoverSignal>();
-    let book_id = library
+    let (book_file, book_id) = library
         .read()
         .as_ref()
         .and_then(|lib| {
-            lib.book(&source)
-                .and_then(|book| str_at(&book.extra, "id").map(str::to_string))
+            let id = str_at(&lib.book(&source)?.extra, "id")?.to_string();
+            Some((lib.book_files.get(&source.to_lowercase())?.clone(), id))
         })
         .unwrap_or_default();
-    let chapters = use_resource(use_reactive!(|book_id| async move { data::load_book(&book_id).await }));
+    let chapters = use_resource(use_reactive!(|book_file, book_id| async move {
+        data::load_book(&book_file, &book_id).await
+    }));
     let path: Vec<usize> = section.iter().map_while(|part| part.parse().ok()).take(2).collect();
     let selected = if path.is_empty() { vec![0] } else { path };
 

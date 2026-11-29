@@ -1,12 +1,14 @@
 pub mod books;
 pub mod db;
 mod github;
+pub mod homebrew;
 pub mod loader;
 mod props;
 pub mod snapshot;
 mod sync;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::model::{
     Action, Background, BookMeta, Class, ClassFeature, Condition, Feat, Hazard, Item, Monster, Object, Other, Race,
@@ -43,6 +45,13 @@ pub struct Library {
     pub other: HashMap<EntityKind, Vec<Other>>,
     pub spell_lookup: SpellLookup,
     pub books: Vec<BookMeta>,
+    /// The cache key of the file each book's or adventure's text is in, by
+    /// its lowercased source.
+    pub book_files: HashMap<String, String>,
+    /// Every source of the homebrew repository, enabled or not; stored apart
+    /// from the library.
+    #[serde(skip)]
+    pub homebrew: Vec<homebrew::HomebrewSource>,
     /// Derived from the entities above, so it is rebuilt rather than
     /// stored (see [`Library::indexed`]).
     #[serde(skip)]
@@ -285,6 +294,26 @@ impl Library {
             .iter()
             .find(|b| b.source.eq_ignore_ascii_case(code))
             .map(|b| b.name.as_str())
+            .or_else(|| {
+                self.homebrew
+                    .iter()
+                    .find(|s| s.code.eq_ignore_ascii_case(code))
+                    .map(|s| s.title.as_str())
+            })
+    }
+
+    /// Whether `code` is a source of the homebrew repository.
+    pub fn is_homebrew(&self, code: &str) -> bool {
+        self.homebrew.iter().any(|s| s.code.eq_ignore_ascii_case(code))
+    }
+
+    /// What a source's tag says: its code, or a homebrew source's
+    /// abbreviation (its code tends to be long).
+    pub fn source_label<'a>(&'a self, code: &'a str) -> &'a str {
+        self.homebrew
+            .iter()
+            .find(|s| s.code.eq_ignore_ascii_case(code))
+            .map_or(code, |s| s.abbreviation.as_str())
     }
 }
 
@@ -326,13 +355,14 @@ pub async fn update_available() -> Result<bool, String> {
     Ok(stored.as_deref() != Some(remote.as_str()))
 }
 
-/// Loads the library for app startup: if no data is cached yet, downloads
-/// the full `data/` tree first (reporting progress); then loads the cached
-/// library snapshot, preparing (parsing and saving) it first when there is
-/// none for this data and build. It doesn't check for updates - that's a
-/// separate, explicit action (see [`update_available`] and
-/// [`resync_and_reload`]).
-pub async fn load_library(mut progress: Signal<String>) -> Result<Library, String> {
+/// Loads the library with the `enabled` homebrew sources (lowercased codes):
+/// if no data is cached yet, downloads the full `data/` tree and the
+/// homebrew index first, and downloads the homebrew files that are missing
+/// (reporting progress); then loads the cached library snapshot, preparing
+/// (parsing and saving) it first when there is none for this data, homebrew
+/// and build. It doesn't check for updates - that's a separate, explicit
+/// action (see [`update_available`] and [`resync_and_reload`]).
+pub async fn load_library(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
     let stored = sync::stored_sha().await?;
     let sha = match stored {
         Some(sha) if sync::cached_file_count().await? > 0 => sha,
@@ -343,47 +373,69 @@ pub async fn load_library(mut progress: Signal<String>) -> Result<Library, Strin
             sha
         }
     };
-    progress.set("Loading library...".to_string());
-    match snapshot::load(&sha).await? {
-        Some(library) => Ok(library),
-        None => prepare_library(&sha, progress).await,
-    }
+    let index = match homebrew::stored_index().await? {
+        Some(index) => index,
+        None => {
+            progress.set("Fetching the homebrew index...".to_string());
+            homebrew::sync_index().await?
+        }
+    };
+    finish_loading(&sha, index, enabled, progress).await
 }
 
-/// The chapters of the book or adventure with the given `books.json` or
-/// `adventures.json` id, read from the cached files: its text is far larger
-/// than the rest of the library, so it is parsed only when its page is opened.
-pub async fn load_book(id: &str) -> Result<Vec<Value>, String> {
-    let id = id.to_lowercase();
-    let mut path = format!("book/book-{id}.json");
-    let mut cached = db::get(db::STORE_FILES, &path).await?;
-    if cached.is_none() {
-        path = format!("adventure/adventure-{id}.json");
-        cached = db::get(db::STORE_FILES, &path).await?;
-    }
-    let raw = cached.ok_or_else(|| format!("{path} missing from the local data cache"))?;
-    let mut file: Value = serde_json::from_str(&raw).map_err(|e| format!("parsing {path}: {e}"))?;
-    Ok(loader::take_chapters(&mut file))
-}
-
-/// Downloads what changed in the latest `data/` tree and prepares the
-/// library from it - the action behind the update icon button.
-pub async fn resync_and_reload(mut progress: Signal<String>) -> Result<Library, String> {
+/// Downloads what changed in the latest `data/` tree, the homebrew index and
+/// the enabled homebrew sources, and prepares the library from them - the
+/// action behind the update icon button.
+pub async fn resync_and_reload(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
     progress.set("Checking for updates...".to_string());
     let sha = sync::remote_sha().await?;
     sync::sync_files(&sha, progress).await?;
-    prepare_library(&sha, progress).await
+    progress.set("Fetching the homebrew index...".to_string());
+    let index = homebrew::sync_index().await?;
+    finish_loading(&sha, index, enabled, progress).await
 }
 
-/// Parses the cached files into a library and caches it as the snapshot for
-/// `data_sha`.
-async fn prepare_library(data_sha: &str, mut progress: Signal<String>) -> Result<Library, String> {
-    let library = loader::parse_library(progress).await?;
-    progress.set("Caching the prepared library...".to_string());
-    // The snapshot only speeds up later starts, so failing to save it (e.g.
-    // storage quota) must not fail this one.
-    let _ = snapshot::save(&library, data_sha).await;
+/// Brings the homebrew files in line with `enabled`, then loads the
+/// library's snapshot, or prepares it when there is none for this data,
+/// homebrew and build.
+async fn finish_loading(
+    sha: &str,
+    index: Vec<homebrew::HomebrewSource>,
+    enabled: BTreeSet<String>,
+    mut progress: Signal<String>,
+) -> Result<Library, String> {
+    homebrew::sync_files(&index, &enabled, progress).await?;
+    let mut hasher = DefaultHasher::new();
+    enabled.hash(&mut hasher);
+    let mut files: Vec<(String, u64)> = homebrew::stored_files().await?.into_iter().collect();
+    files.sort();
+    files.hash(&mut hasher);
+    let key = format!("{sha}:{:x}", hasher.finish());
+    progress.set("Loading library...".to_string());
+    let mut library = match snapshot::load(&key).await? {
+        Some(library) => library,
+        None => {
+            let library = loader::parse_library(enabled, progress).await?;
+            progress.set("Caching the prepared library...".to_string());
+            // The snapshot only speeds up later starts, so failing to save it
+            // (e.g. storage quota) must not fail this one.
+            let _ = snapshot::save(&library, &key).await;
+            library
+        }
+    };
+    library.homebrew = index;
     Ok(library)
+}
+
+/// The chapters of the book or adventure `id`, read from the cached file at
+/// `path`: its text is far larger than the rest of the library, so it is
+/// parsed only when its page is opened.
+pub async fn load_book(path: &str, id: &str) -> Result<Vec<Value>, String> {
+    let raw = db::get(db::STORE_FILES, path)
+        .await?
+        .ok_or_else(|| format!("{path} missing from the local data cache"))?;
+    let mut file: Value = serde_json::from_str(&raw).map_err(|e| format!("parsing {path}: {e}"))?;
+    Ok(loader::take_chapters(&mut file, id))
 }
 
 #[cfg(test)]

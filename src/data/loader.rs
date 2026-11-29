@@ -3,7 +3,7 @@
 //! a curated subset - this is a reference library, so completeness matters
 //! more than trimming it down.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use dioxus::prelude::{Signal, WritableExt};
 use serde::de::DeserializeOwned;
@@ -18,6 +18,7 @@ use crate::routes::EntityKind;
 use crate::search::SearchIndex;
 
 use super::books;
+use super::homebrew::PREFIX;
 use super::props::{apply_all_properties, apply_own_properties, expand_item_entries};
 use super::{db, ItemType, Library, SpellLookup};
 
@@ -26,19 +27,28 @@ use super::{db, ItemType, Library, SpellLookup};
 #[allow(async_fn_in_trait)]
 pub trait DataSource {
     async fn value(&self, path: &str) -> Result<Value, String>;
+
+    /// The homebrew to load besides the `data/` files.
+    async fn homebrew(&self) -> Result<Brew, String> {
+        Ok(Brew::default())
+    }
 }
 
-/// The IndexedDB cache that `super::sync::sync_files` populates.
+/// The IndexedDB cache that `super::sync::sync_files` and
+/// `super::homebrew::sync_files` populate.
 struct CacheSource {
     files: HashMap<String, String>,
+    /// The lowercased codes of the homebrew sources to load.
+    enabled: BTreeSet<String>,
 }
 
 impl CacheSource {
     /// Reads every cached file in one transaction; opening the database and
     /// a transaction per file would dominate the parse otherwise.
-    async fn open() -> Result<Self, String> {
+    async fn open(enabled: BTreeSet<String>) -> Result<Self, String> {
         Ok(CacheSource {
             files: db::get_all(db::STORE_FILES).await?.into_iter().collect(),
+            enabled,
         })
     }
 }
@@ -51,6 +61,58 @@ impl DataSource for CacheSource {
             .ok_or_else(|| format!("{path} missing from the local data cache"))?;
         serde_json::from_str(raw).map_err(|e| format!("parsing {path}: {e}"))
     }
+
+    async fn homebrew(&self) -> Result<Brew, String> {
+        let mut files = Vec::new();
+        for (path, raw) in self.files.iter().filter(|(path, _)| path.starts_with(PREFIX)) {
+            let file = serde_json::from_str(raw).map_err(|e| format!("parsing {path}: {e}"))?;
+            files.push((path.clone(), file));
+        }
+        Ok(Brew::new(files, &self.enabled))
+    }
+}
+
+/// The entities of homebrew files, by the array they are listed in, keeping
+/// only those of the enabled sources (a file may hold several).
+#[derive(Default)]
+pub struct Brew {
+    arrays: HashMap<String, Vec<Value>>,
+    /// The cache key of the file each book's or adventure's text is in, by
+    /// its lowercased id.
+    book_files: HashMap<String, String>,
+}
+
+impl Brew {
+    /// `enabled` holds lowercased source codes.
+    pub fn new(files: Vec<(String, Value)>, enabled: &BTreeSet<String>) -> Self {
+        let mut brew = Brew::default();
+        for (path, file) in files {
+            let Value::Object(file) = file else { continue };
+            for (key, value) in file {
+                let Value::Array(entities) = value else { continue };
+                if key.starts_with('_') {
+                    continue;
+                }
+                for entity in entities {
+                    if matches!(key.as_str(), "bookData" | "adventureData") {
+                        if let Some(id) = entity.get("id").and_then(Value::as_str) {
+                            brew.book_files.insert(id.to_lowercase(), path.clone());
+                        }
+                    }
+                    let source = entity.get("source").and_then(Value::as_str);
+                    if source.is_none_or(|s| enabled.contains(&s.to_lowercase())) {
+                        brew.arrays.entry(key.clone()).or_default().push(entity);
+                    }
+                }
+            }
+        }
+        brew
+    }
+
+    /// A copy of every entity listed in `key` arrays.
+    fn get(&self, key: &str) -> Vec<Value> {
+        self.arrays.get(key).cloned().unwrap_or_default()
+    }
 }
 
 /// Takes the array at `file[key]` out of the file, or empty if the file or
@@ -62,12 +124,23 @@ pub(super) fn take_array(file: &mut Value, key: &str) -> Vec<Value> {
     }
 }
 
-/// Takes the chapter list out of a book or adventure file: the `data` of
-/// the single entry of its `bookData` or `adventureData` array.
-pub(super) fn take_chapters(file: &mut Value) -> Vec<Value> {
-    ["bookData", "adventureData"]
+/// Takes the chapter list of the book or adventure with the given id out of
+/// its file: the `data` of its entry of the file's `bookData` or
+/// `adventureData` array, or of the array's only entry.
+pub(super) fn take_chapters(file: &mut Value, id: &str) -> Vec<Value> {
+    let entries: Vec<Value> = ["bookData", "adventureData"]
         .into_iter()
-        .find_map(|key| take_array(file, key).into_iter().next())
+        .flat_map(|key| take_array(file, key))
+        .collect();
+    let single = entries.len() == 1;
+    entries
+        .into_iter()
+        .find(|e| {
+            single
+                || e.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|i| i.eq_ignore_ascii_case(id))
+        })
         .map(|mut book| take_array(&mut book, "data"))
         .unwrap_or_default()
 }
@@ -93,8 +166,13 @@ async fn fetch_index(src: &impl DataSource, path: &str) -> Result<BTreeMap<Strin
 }
 
 /// Every array named in `keys`, concatenated across all of `dir`'s
-/// index-listed files.
-async fn indexed_arrays(src: &impl DataSource, dir: &str, keys: &[&str]) -> Result<Vec<Vec<Value>>, String> {
+/// index-listed files and the homebrew.
+async fn indexed_arrays(
+    src: &impl DataSource,
+    brew: &Brew,
+    dir: &str,
+    keys: &[&str],
+) -> Result<Vec<Vec<Value>>, String> {
     let index = fetch_index(src, &format!("{dir}/index.json")).await?;
     let mut out = vec![Vec::new(); keys.len()];
     for filename in index.values() {
@@ -103,16 +181,31 @@ async fn indexed_arrays(src: &impl DataSource, dir: &str, keys: &[&str]) -> Resu
             bucket.extend(take_array(&mut file, key));
         }
     }
+    for (bucket, key) in out.iter_mut().zip(keys) {
+        bucket.extend(brew.get(key));
+    }
     Ok(out)
 }
 
-async fn load_monsters(src: &impl DataSource) -> Result<Vec<Monster>, String> {
-    let raw = indexed_arrays(src, "bestiary", &["monster"]).await?.remove(0);
+/// Every array named in `keys`, concatenated across the `data/` file at
+/// `path` and the homebrew.
+async fn arrays(src: &impl DataSource, brew: &Brew, path: &str, keys: &[&str]) -> Result<Vec<Value>, String> {
+    let mut file = src.value(path).await?;
+    let mut out = Vec::new();
+    for key in keys {
+        out.extend(take_array(&mut file, key));
+        out.extend(brew.get(key));
+    }
+    Ok(out)
+}
+
+async fn load_monsters(src: &impl DataSource, brew: &Brew) -> Result<Vec<Monster>, String> {
+    let raw = indexed_arrays(src, brew, "bestiary", &["monster"]).await?.remove(0);
     Ok(from_values(resolve_copies(raw)))
 }
 
-async fn load_spells(src: &impl DataSource) -> Result<Vec<Spell>, String> {
-    let raw = indexed_arrays(src, "spells", &["spell"]).await?.remove(0);
+async fn load_spells(src: &impl DataSource, brew: &Brew) -> Result<Vec<Spell>, String> {
+    let raw = indexed_arrays(src, brew, "spells", &["spell"]).await?.remove(0);
     Ok(from_values(resolve_copies(raw)))
 }
 
@@ -135,11 +228,12 @@ fn variant_as_item(mut variant: Map<String, Value>) -> Value {
     item
 }
 
-async fn load_items(src: &impl DataSource) -> Result<(Vec<Item>, Vec<ItemType>), String> {
+async fn load_items(src: &impl DataSource, brew: &Brew) -> Result<(Vec<Item>, Vec<ItemType>), String> {
     let mut items = src.value("items.json").await?;
     let mut base = src.value("items-base.json").await?;
     let mut variants = src.value("magicvariants.json").await?;
-    let templates = take_array(&mut base, "itemEntry");
+    let mut templates = take_array(&mut base, "itemEntry");
+    templates.extend(brew.get("itemEntry"));
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
     let types = take_array(&mut base, "itemType")
         .iter()
@@ -154,6 +248,9 @@ async fn load_items(src: &impl DataSource) -> Result<(Vec<Item>, Vec<ItemType>),
     let mut raw = take_array(&mut items, "item");
     raw.extend(take_array(&mut items, "itemGroup"));
     raw.extend(take_array(&mut base, "baseitem"));
+    for key in ["item", "itemGroup", "baseitem"] {
+        raw.extend(brew.get(key));
+    }
     let mut all = resolve_copies(raw);
     for item in all.iter_mut().filter_map(Value::as_object_mut) {
         expand_item_entries(item, &templates);
@@ -161,6 +258,7 @@ async fn load_items(src: &impl DataSource) -> Result<(Vec<Item>, Vec<ItemType>),
     all.extend(
         take_array(&mut variants, "magicvariant")
             .into_iter()
+            .chain(brew.get("magicvariant"))
             .filter_map(|v| v.as_object().cloned())
             .map(variant_as_item),
     );
@@ -173,9 +271,16 @@ async fn load_items(src: &impl DataSource) -> Result<(Vec<Item>, Vec<ItemType>),
 /// de-duplication below include it.
 async fn load_classes(
     src: &impl DataSource,
+    brew: &Brew,
 ) -> Result<(Vec<Class>, Vec<ClassFeature>, Vec<Other>, Vec<ClassFeature>), String> {
     let [classes, class_features, subclasses, subclass_features] = <[Vec<Value>; 4]>::try_from(
-        indexed_arrays(src, "class", &["class", "classFeature", "subclass", "subclassFeature"]).await?,
+        indexed_arrays(
+            src,
+            brew,
+            "class",
+            &["class", "classFeature", "subclass", "subclassFeature"],
+        )
+        .await?,
     )
     .map_err(|_| "class index shape".to_string())?;
     let subclasses: Vec<Other> = from_values(resolve_copies_by(subclasses, subclass_key));
@@ -220,10 +325,9 @@ fn subrace_key(v: &Value) -> Option<String> {
     crate::model::copy::key_with_fields(v, ["raceName", "raceSource"])
 }
 
-async fn load_races(src: &impl DataSource) -> Result<Vec<Race>, String> {
-    let mut file = src.value("races.json").await?;
-    let mut all = resolve_copies(take_array(&mut file, "race"));
-    let subraces = resolve_copies_by(take_array(&mut file, "subrace"), subrace_key);
+async fn load_races(src: &impl DataSource, brew: &Brew) -> Result<Vec<Race>, String> {
+    let mut all = resolve_copies(arrays(src, brew, "races.json", &["race"]).await?);
+    let subraces = resolve_copies_by(arrays(src, brew, "races.json", &["subrace"]).await?, subrace_key);
     all.extend(
         subraces
             .into_iter()
@@ -233,39 +337,45 @@ async fn load_races(src: &impl DataSource) -> Result<Vec<Race>, String> {
     Ok(from_values(all))
 }
 
-async fn load_backgrounds(src: &impl DataSource) -> Result<Vec<Background>, String> {
-    let mut file = src.value("backgrounds.json").await?;
-    Ok(from_values(resolve_copies(take_array(&mut file, "background"))))
+async fn load_backgrounds(src: &impl DataSource, brew: &Brew) -> Result<Vec<Background>, String> {
+    Ok(from_values(resolve_copies(
+        arrays(src, brew, "backgrounds.json", &["background"]).await?,
+    )))
 }
 
-async fn load_feats(src: &impl DataSource) -> Result<Vec<Feat>, String> {
-    let mut file = src.value("feats.json").await?;
-    Ok(from_values(resolve_copies(take_array(&mut file, "feat"))))
+async fn load_feats(src: &impl DataSource, brew: &Brew) -> Result<Vec<Feat>, String> {
+    Ok(from_values(resolve_copies(
+        arrays(src, brew, "feats.json", &["feat"]).await?,
+    )))
 }
 
-async fn load_conditions(src: &impl DataSource) -> Result<Vec<Condition>, String> {
-    let mut file = src.value("conditionsdiseases.json").await?;
-    let mut raw = take_array(&mut file, "condition");
-    raw.extend(take_array(&mut file, "disease"));
-    raw.extend(take_array(&mut file, "status"));
+async fn load_conditions(src: &impl DataSource, brew: &Brew) -> Result<Vec<Condition>, String> {
+    let raw = arrays(
+        src,
+        brew,
+        "conditionsdiseases.json",
+        &["condition", "disease", "status"],
+    )
+    .await?;
     Ok(from_values(resolve_copies(raw)))
 }
 
-async fn load_objects(src: &impl DataSource) -> Result<Vec<Object>, String> {
-    let mut file = src.value("objects.json").await?;
-    Ok(from_values(resolve_copies(take_array(&mut file, "object"))))
+async fn load_objects(src: &impl DataSource, brew: &Brew) -> Result<Vec<Object>, String> {
+    Ok(from_values(resolve_copies(
+        arrays(src, brew, "objects.json", &["object"]).await?,
+    )))
 }
 
-async fn load_actions(src: &impl DataSource) -> Result<Vec<Action>, String> {
-    let mut file = src.value("actions.json").await?;
-    Ok(from_values(resolve_copies(take_array(&mut file, "action"))))
+async fn load_actions(src: &impl DataSource, brew: &Brew) -> Result<Vec<Action>, String> {
+    Ok(from_values(resolve_copies(
+        arrays(src, brew, "actions.json", &["action"]).await?,
+    )))
 }
 
-async fn load_hazards(src: &impl DataSource) -> Result<Vec<Hazard>, String> {
-    let mut file = src.value("trapshazards.json").await?;
-    let mut raw = take_array(&mut file, "trap");
-    raw.extend(take_array(&mut file, "hazard"));
-    Ok(from_values(resolve_copies(raw)))
+async fn load_hazards(src: &impl DataSource, brew: &Brew) -> Result<Vec<Hazard>, String> {
+    Ok(from_values(resolve_copies(
+        arrays(src, brew, "trapshazards.json", &["trap", "hazard"]).await?,
+    )))
 }
 
 /// Where each kind that shares the minimal (name, source, page, entries)
@@ -382,15 +492,16 @@ fn dedupe(kind: EntityKind, items: Vec<Other>) -> Vec<Other> {
     out
 }
 
-async fn load_other(src: &impl DataSource, subclasses: Vec<Other>) -> Result<HashMap<EntityKind, Vec<Other>>, String> {
+/// The kinds of [`OTHER_SOURCES`], and the cache key of the file each book's
+/// text is in, by its lowercased source.
+async fn load_other(
+    src: &impl DataSource,
+    brew: &Brew,
+    subclasses: Vec<Other>,
+) -> Result<(HashMap<EntityKind, Vec<Other>>, HashMap<String, String>), String> {
     let mut by_kind: HashMap<EntityKind, Vec<Other>> = HashMap::new();
     for (kind, path, keys) in OTHER_SOURCES {
-        let mut file = src.value(path).await?;
-        let mut raw = Vec::new();
-        for key in *keys {
-            raw.extend(take_array(&mut file, key));
-        }
-        let raw = resolve_copies(raw)
+        let raw = resolve_copies(arrays(src, brew, path, keys).await?)
             .into_iter()
             .filter_map(|v| v.as_object().cloned())
             .map(|m| Value::Object(normalize(*kind, m)))
@@ -398,7 +509,7 @@ async fn load_other(src: &impl DataSource, subclasses: Vec<Other>) -> Result<Has
         by_kind.entry(*kind).or_default().extend(from_values::<Other>(raw));
     }
     by_kind.entry(EntityKind::Subclasses).or_default().extend(subclasses);
-    let (rules, tables) = load_book_content(src).await?;
+    let (rules, tables, book_files) = load_book_content(src, brew).await?;
     by_kind.entry(EntityKind::Rules).or_default().extend(rules);
     // Standalone tables are the curated copies of tables that also sit in books.
     let known: HashSet<(String, String)> = by_kind
@@ -415,16 +526,22 @@ async fn load_other(src: &impl DataSource, subclasses: Vec<Other>) -> Result<Has
     for (kind, items) in by_kind.iter_mut() {
         *items = dedupe(*kind, std::mem::take(items));
     }
-    Ok(by_kind)
+    Ok((by_kind, book_files))
 }
 
 /// The rules and captioned tables inside the text of every book, and the
-/// tables of every adventure (see [`books::extract`]).
-async fn load_book_content(src: &impl DataSource) -> Result<(Vec<Other>, Vec<Other>), String> {
-    let (mut rules, mut tables) = (Vec::new(), Vec::new());
+/// tables of every adventure (see [`books::extract`]), and the cache key of
+/// the file each one's text is in, by its lowercased source.
+async fn load_book_content(
+    src: &impl DataSource,
+    brew: &Brew,
+) -> Result<(Vec<Other>, Vec<Other>, HashMap<String, String>), String> {
+    let (mut rules, mut tables, mut files) = (Vec::new(), Vec::new(), HashMap::new());
     for (index, dir, with_rules) in [("books.json", "book", true), ("adventures.json", "adventure", false)] {
+        let key = if with_rules { "book" } else { "adventure" };
         let mut listing = src.value(index).await?;
-        for meta in take_array(&mut listing, if with_rules { "book" } else { "adventure" }) {
+        let official = take_array(&mut listing, key).into_iter().map(|meta| (meta, false));
+        for (meta, homebrew) in official.chain(brew.get(key).into_iter().map(|meta| (meta, true))) {
             let (Some(id), Some(source), Some(name)) = (
                 meta.get("id").and_then(Value::as_str),
                 meta.get("source").and_then(Value::as_str),
@@ -432,23 +549,30 @@ async fn load_book_content(src: &impl DataSource) -> Result<(Vec<Other>, Vec<Oth
             ) else {
                 continue;
             };
-            let mut file = src.value(&format!("{dir}/{dir}-{}.json", id.to_lowercase())).await?;
-            let content = books::extract(source, name, &take_chapters(&mut file), with_rules);
+            let path = if homebrew {
+                let Some(path) = brew.book_files.get(&id.to_lowercase()) else {
+                    continue;
+                };
+                path.clone()
+            } else {
+                format!("{dir}/{dir}-{}.json", id.to_lowercase())
+            };
+            let mut file = src.value(&path).await?;
+            let content = books::extract(source, name, &take_chapters(&mut file, id), with_rules);
             rules.extend(from_values::<Other>(content.rules));
             tables.extend(from_values::<Other>(content.tables));
+            files.insert(source.to_lowercase(), path);
         }
     }
-    Ok((rules, tables))
+    Ok((rules, tables, files))
 }
 
 /// Metadata for every bundled book/adventure - not the Books section itself
 /// (not entities), just used to resolve a source
 /// code to its full title for the source tag's tooltip (`Library::source_full_name`).
-async fn load_books(src: &impl DataSource) -> Result<Vec<BookMeta>, String> {
-    let mut books = src.value("books.json").await?;
-    let mut adventures = src.value("adventures.json").await?;
-    let mut raw = take_array(&mut books, "book");
-    raw.extend(take_array(&mut adventures, "adventure"));
+async fn load_books(src: &impl DataSource, brew: &Brew) -> Result<Vec<BookMeta>, String> {
+    let mut raw = arrays(src, brew, "books.json", &["book"]).await?;
+    raw.extend(arrays(src, brew, "adventures.json", &["adventure"]).await?);
     Ok(from_values(raw))
 }
 
@@ -459,41 +583,44 @@ async fn load_spell_lookup(src: &impl DataSource) -> Result<SpellLookup, String>
 
 /// Parses every kind out of the local cache into a [`Library`], reporting
 /// progress. Assumes the cache is already populated (see
-/// `super::sync::sync_files`).
-pub async fn parse_library(mut progress: Signal<String>) -> Result<Library, String> {
-    let source = CacheSource::open().await?;
+/// `super::sync::sync_files`). `enabled` holds the lowercased codes of the
+/// homebrew sources to load.
+pub async fn parse_library(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
+    let source = CacheSource::open(enabled).await?;
     parse_library_from(&source, |message| progress.set(message.to_string())).await
 }
 
 /// [`parse_library`] over any [`DataSource`].
 pub async fn parse_library_from(src: &impl DataSource, mut progress: impl FnMut(&str)) -> Result<Library, String> {
+    progress("Parsing homebrew...");
+    let brew = &src.homebrew().await?;
     progress("Parsing classes...");
-    let (classes, class_features, subclasses, subclass_features) = load_classes(src).await?;
+    let (classes, class_features, subclasses, subclass_features) = load_classes(src, brew).await?;
     progress("Parsing monsters...");
-    let monsters = load_monsters(src).await?;
+    let monsters = load_monsters(src, brew).await?;
     progress("Parsing spells...");
-    let spells = load_spells(src).await?;
+    let spells = load_spells(src, brew).await?;
     let spell_lookup = load_spell_lookup(src).await?;
     progress("Parsing items...");
-    let (items, item_types) = load_items(src).await?;
+    let (items, item_types) = load_items(src, brew).await?;
     progress("Parsing races...");
-    let races = load_races(src).await?;
+    let races = load_races(src, brew).await?;
     progress("Parsing backgrounds...");
-    let backgrounds = load_backgrounds(src).await?;
+    let backgrounds = load_backgrounds(src, brew).await?;
     progress("Parsing feats...");
-    let feats = load_feats(src).await?;
+    let feats = load_feats(src, brew).await?;
     progress("Parsing conditions...");
-    let conditions = load_conditions(src).await?;
+    let conditions = load_conditions(src, brew).await?;
     progress("Parsing objects...");
-    let objects = load_objects(src).await?;
+    let objects = load_objects(src, brew).await?;
     progress("Parsing actions...");
-    let actions = load_actions(src).await?;
+    let actions = load_actions(src, brew).await?;
     progress("Parsing hazards...");
-    let hazards = load_hazards(src).await?;
+    let hazards = load_hazards(src, brew).await?;
     progress("Parsing remaining reference data...");
-    let other = load_other(src, subclasses).await?;
+    let (other, book_files) = load_other(src, brew, subclasses).await?;
     progress("Parsing books...");
-    let books = load_books(src).await?;
+    let books = load_books(src, brew).await?;
 
     Ok(Library {
         monsters,
@@ -513,6 +640,8 @@ pub async fn parse_library_from(src: &impl DataSource, mut progress: impl FnMut(
         other,
         spell_lookup,
         books,
+        book_files,
+        homebrew: Vec::new(),
         search_index: SearchIndex::default(),
         pin_index: HashMap::new(),
     }

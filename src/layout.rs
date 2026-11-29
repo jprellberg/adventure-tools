@@ -6,8 +6,9 @@ use crate::pins::{PinList, Pins};
 use crate::render::{render_entity_preview, RenderCtx};
 use crate::routes::{EntityKind, Route, View};
 use crate::search::{Facet, Filters, Scale};
+use crate::sources::EnabledHomebrew;
 use crate::state::LibrarySignal;
-use crate::{EntityTarget, HoverSignal, LastDetail, ResyncRequest, SearchInput, UpdateAvailable, Use2024Rules};
+use crate::{EntityTarget, HoverSignal, LastDetail, Reload, ReloadRequest, SearchInput, UpdateAvailable, Use2024Rules};
 
 /// How long to wait after the last keystroke before re-running the search:
 /// long enough that fast typing doesn't re-filter the whole corpus on every
@@ -103,7 +104,7 @@ pub fn RootLayout() -> Element {
 fn SearchHeader() -> Element {
     let mut search_input = use_context::<SearchInput>().0;
     let update_available = use_context::<Signal<UpdateAvailable>>();
-    let resync = use_context::<ResyncRequest>();
+    let reload = use_context::<ReloadRequest>();
     let mut pins = use_context::<Pins>();
     let last_detail = use_context::<LastDetail>().0;
     let mut filters_open = use_signal(|| false);
@@ -336,7 +337,7 @@ fn SearchHeader() -> Element {
                     class: "pointer-events-auto mt-1.5 shrink-0 rounded-full border border-blue-300 bg-blue-50 px-3 py-2 text-sm text-blue-700 hover:bg-blue-100",
                     title: "A data update is available - click to download it",
                     aria_label: "Update data",
-                    onclick: move |_| resync.send(()),
+                    onclick: move |_| reload.send(Reload::Update),
                     "⭯"
                 }
             }
@@ -346,17 +347,27 @@ fn SearchHeader() -> Element {
 
 /// The filter options below the search bar: a checkbox list each for the
 /// kinds and sources shown (the latter with the ruleset toggle, which
-/// switches the core rulebooks), and the kind-specific filters, each of
-/// which restricts the results to its own kind.
+/// switches the core rulebooks, followed by the homebrew sources, which
+/// are downloaded and loaded when switched on), and the kind-specific
+/// filters, each of which restricts the results to its own kind.
 #[component]
 fn FilterPanel() -> Element {
     let library = use_context::<LibrarySignal>();
     let mut rules = use_context::<Signal<Use2024Rules>>();
     let mut filters = use_context::<Signal<Filters>>();
+    let mut homebrew = use_context::<EnabledHomebrew>().0;
+    let reload = use_context::<ReloadRequest>();
     let Some(lib) = library.read().clone() else {
         return rsx! {};
     };
     let current = filters.read().clone();
+    let official: Vec<Box<str>> = lib
+        .search_index
+        .sources
+        .iter()
+        .filter(|source| !lib.is_homebrew(source))
+        .cloned()
+        .collect();
 
     let kinds: Vec<SelectOption> = EntityKind::all()
         .map(|kind| SelectOption {
@@ -366,9 +377,8 @@ fn FilterPanel() -> Element {
             checked: current.kind_shown(kind),
         })
         .collect();
-    let sources: Vec<SelectOption> = lib
-        .search_index
-        .sources
+    let enabled = homebrew.read().clone();
+    let sources: Vec<SelectOption> = official
         .iter()
         .map(|source| SelectOption {
             label: source.to_string(),
@@ -376,6 +386,12 @@ fn FilterPanel() -> Element {
             classes: Some(source_badge_classes(source)),
             checked: current.source_shown(source),
         })
+        .chain(lib.homebrew.iter().map(|source| SelectOption {
+            label: source.abbreviation.clone(),
+            title: Some(format!("{} (homebrew)", source.title)),
+            classes: Some(source_badge_classes(&source.code)),
+            checked: enabled.contains(&source.code.to_lowercase()),
+        }))
         .collect();
     let range_slider = |scale: Scale| {
         rsx! {
@@ -455,18 +471,31 @@ fn FilterPanel() -> Element {
                             options: sources,
                             on_toggle: {
                                 let lib = lib.clone();
+                                let official = official.clone();
                                 move |i: usize| {
-                                    filters.write().toggle_source(&lib.search_index.sources[i]);
+                                    if let Some(source) = official.get(i) {
+                                        filters.write().toggle_source(source);
+                                    } else if let Some(source) = lib.homebrew.get(i - official.len()) {
+                                        let code = source.code.to_lowercase();
+                                        homebrew
+                                            .with_mut(|enabled| {
+                                                if !enabled.remove(&code) {
+                                                    enabled.insert(code);
+                                                }
+                                            });
+                                        reload.send(Reload::Homebrew);
+                                    }
                                 }
                             },
                             for (shown, label) in [(true, "all"), (false, "none")] {
                                 ListAction {
                                     key: "{label}",
                                     label,
+                                    title: "Show {label} of the official sources",
                                     onclick: {
-                                        let lib = lib.clone();
+                                        let official = official.clone();
                                         move |_| {
-                                            filters.write().set_all_sources(shown, &lib.search_index.sources);
+                                            filters.write().set_all_sources(shown, &official);
                                         }
                                     },
                                 }
@@ -586,6 +615,10 @@ struct SelectOption {
     checked: bool,
 }
 
+/// How many options a scrolling [`MultiSelect`] renders at first, and adds
+/// each time it is scrolled near the end.
+const LIST_PAGE: usize = 60;
+
 /// A scrolling list of checkboxes, filtered by what is typed into its
 /// search field, which typing anywhere in the list goes to; Enter toggles
 /// the first match. `on_toggle` gets the index of the option clicked;
@@ -602,6 +635,9 @@ fn MultiSelect(
     // height limit would overflow the columns sideways.
     let layout = columns.map_or("max-h-40 overflow-y-auto".to_string(), |c| format!("{c} gap-0"));
     let mut query = use_signal(String::new);
+    // A long list renders its options a page at a time, the next page once
+    // it is scrolled near the end.
+    let mut rendered = use_signal(|| LIST_PAGE);
     let needle = query().to_lowercase();
     let visible: Vec<(usize, SelectOption)> = options
         .iter()
@@ -613,6 +649,7 @@ fn MultiSelect(
         })
         .collect();
     let first_visible = visible.first().map(|(i, _)| *i);
+    let visible_count = visible.len();
 
     rsx! {
         div {
@@ -624,7 +661,10 @@ fn MultiSelect(
                     r#type: "text",
                     placeholder: "Type to filter…",
                     value: "{query}",
-                    oninput: move |e| query.set(e.value()),
+                    oninput: move |e| {
+                        query.set(e.value());
+                        rendered.set(LIST_PAGE);
+                    },
                     onkeydown: move |e| {
                         if e.key() == Key::Enter {
                             if let Some(i) = first_visible {
@@ -635,10 +675,18 @@ fn MultiSelect(
                 }
                 div { class: "flex shrink-0 gap-2", {children} }
             }
-            div { class: "py-1 {layout}",
-                for (i, option) in visible {
+            div {
+                class: "py-1 {layout}",
+                onscroll: move |e| {
+                    let data = e.data();
+                    let remaining = data.scroll_height() as f64 - data.scroll_top() - data.client_height() as f64;
+                    if remaining < 200.0 && rendered() < visible_count {
+                        rendered += LIST_PAGE;
+                    }
+                },
+                for (i, option) in visible.into_iter().take(if columns.is_some() { usize::MAX } else { rendered() }) {
                     label {
-                        key: "{option.label}",
+                        key: "{i}",
                         class: "flex break-inside-avoid cursor-pointer items-center gap-2 px-2 py-0.5 text-xs hover:bg-gray-50",
                         title: option.title.clone().unwrap_or_else(|| option.label.clone()),
                         input {

@@ -4,18 +4,18 @@
 //! postcard - handles the self-describing `serde_json::Value`s the model
 //! keeps) and every later start just deserializes it.
 //!
-//! A snapshot is valid for one data commit *and* one build of the code: the
-//! key combines the synced commit sha with a fingerprint of the sources
-//! (`build.rs`), so changing either discards it and the library is
-//! prepared again from the cached files.
+//! A snapshot is valid for one data version *and* one build of the code: the
+//! key combines the data key (the synced commit sha and the homebrew loaded)
+//! with a fingerprint of the sources (`build.rs`), so changing either
+//! discards it and the library is prepared again from the cached files.
 
 use super::{db, Library};
 
 const KEY_LIBRARY: &str = "library";
 const KEY_SNAPSHOT: &str = "snapshot_key";
 
-fn snapshot_key(data_sha: &str) -> String {
-    format!("{}:{data_sha}", env!("SOURCE_FINGERPRINT"))
+fn snapshot_key(data_key: &str) -> String {
+    format!("{}:{data_key}", env!("SOURCE_FINGERPRINT"))
 }
 
 pub fn encode(library: &Library) -> Result<Vec<u8>, String> {
@@ -27,9 +27,9 @@ pub fn decode(bytes: &[u8]) -> Result<Library, String> {
     Ok(library.indexed())
 }
 
-/// The cached library for `data_sha`, if one was saved for this build.
-pub async fn load(data_sha: &str) -> Result<Option<Library>, String> {
-    if db::get(db::STORE_META, KEY_SNAPSHOT).await?.as_deref() != Some(&snapshot_key(data_sha)) {
+/// The cached library for `data_key`, if one was saved for this build.
+pub async fn load(data_key: &str) -> Result<Option<Library>, String> {
+    if db::get(db::STORE_META, KEY_SNAPSHOT).await?.as_deref() != Some(&snapshot_key(data_key)) {
         return Ok(None);
     }
     let Some(bytes) = db::get_bytes(db::STORE_SNAPSHOT, KEY_LIBRARY).await? else {
@@ -39,10 +39,10 @@ pub async fn load(data_sha: &str) -> Result<Option<Library>, String> {
     Ok(decode(&bytes).ok())
 }
 
-pub async fn save(library: &Library, data_sha: &str) -> Result<(), String> {
+pub async fn save(library: &Library, data_key: &str) -> Result<(), String> {
     // Invalidate first so a failure midway can't leave a key that vouches
     // for bytes that were never written.
     db::put(db::STORE_META, KEY_SNAPSHOT, "").await?;
     db::put_bytes(db::STORE_SNAPSHOT, KEY_LIBRARY, &encode(library)?).await?;
-    db::put(db::STORE_META, KEY_SNAPSHOT, &snapshot_key(data_sha)).await
+    db::put(db::STORE_META, KEY_SNAPSHOT, &snapshot_key(data_key)).await
 }

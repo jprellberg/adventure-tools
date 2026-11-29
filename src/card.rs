@@ -37,7 +37,7 @@ pub fn kind_source_tags(kind: EntityKind, source: &str, lib: &Library) -> Elemen
         }
         span { class: "ml-1 rounded px-1.75 py-0.5 align-middle text-[10px] font-medium uppercase tracking-wide {source_classes}",
             title: "{source_title}",
-            "{source}"
+            "{lib.source_label(source)}"
         }
     }
 }
