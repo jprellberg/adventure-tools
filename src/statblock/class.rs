@@ -346,12 +346,7 @@ fn starting_equipment(eq: &Map<String, Value>, ctx: RenderCtx) -> Element {
         .get("entries")
         .and_then(Value::as_array)
         .map(|a| a.iter().cloned().map(Entry::from_value).collect())
-        .unwrap_or_else(|| {
-            strings_at(eq, "default")
-                .into_iter()
-                .map(|s| Entry::String(s.to_string()))
-                .collect()
-        });
+        .unwrap_or_else(|| vec![Entry::String(default_equipment_sentence(eq))]);
     let extra_note = if bool_at(eq, "additionalFromBackground") {
         "Plus any equipment from your background."
     } else {
@@ -364,6 +359,29 @@ fn starting_equipment(eq: &Map<String, Value>, ctx: RenderCtx) -> Element {
             p { class: "italic", "{extra_note}" }
         }
     }
+}
+
+/// The 2014 `default` equipment choices joined into one sentence, with the
+/// starting gold alternative: "*You start with:* (a) a quarterstaff or (b) a
+/// dagger; …; and a spellbook. *Alternatively,* 4d4 × 10 GP."
+fn default_equipment_sentence(eq: &Map<String, Value>) -> String {
+    let choices: Vec<String> = strings_at(eq, "default")
+        .into_iter()
+        .map(|s| {
+            s.strip_prefix("A ")
+                .map_or_else(|| s.to_string(), |rest| format!("a {rest}"))
+        })
+        .collect();
+    let list = match choices.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{}; and {last}", init.join("; ")),
+    };
+    let mut sentence = format!("{{@i You start with:}} {list}.");
+    if let Some(gold) = str_at(eq, "goldAlternative") {
+        sentence.push_str(&format!(" {{@i Alternatively,}} {gold} GP."));
+    }
+    sentence
 }
 
 /// The parsed pieces of a `classFeatures` reference such as
