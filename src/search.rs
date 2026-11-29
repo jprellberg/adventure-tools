@@ -167,10 +167,20 @@ fn facet_order(facet: Facet, value: &str) -> (usize, String) {
     (rank, value.to_lowercase())
 }
 
+/// The kinds the filter switches off by default: rarely looked-up kinds
+/// that would otherwise crowd the results.
+const DEFAULT_HIDDEN_KINDS: [EntityKind; 4] = [
+    EntityKind::Recipes,
+    EntityKind::CrochetPatterns,
+    EntityKind::Decks,
+    EntityKind::Cards,
+];
+
 /// What the filter menu lets through: the kinds and sources not switched
 /// off, a range per scale and, per facet, the selected values. The default
-/// is the 2024 ruleset: the 2014 core rulebooks are off, everything else is
-/// on, and neither a range bound nor a facet value is set.
+/// is the 2024 ruleset: the 2014 core rulebooks and the
+/// [`DEFAULT_HIDDEN_KINDS`] are off, everything else is on, and neither a
+/// range bound nor a facet value is set.
 #[derive(Clone, PartialEq)]
 pub struct Filters {
     hidden_kinds: HashSet<EntityKind>,
@@ -186,7 +196,7 @@ pub struct Filters {
 impl Default for Filters {
     fn default() -> Self {
         let mut filters = Filters {
-            hidden_kinds: HashSet::new(),
+            hidden_kinds: DEFAULT_HIDDEN_KINDS.into_iter().collect(),
             hidden_sources: HashSet::new(),
             ranges: BTreeMap::new(),
             facets: BTreeMap::new(),
@@ -209,15 +219,15 @@ impl Filters {
     }
 
     /// Whether nothing is filtered out beyond the other edition's core
-    /// rulebooks: every kind and every other source is on, and neither a
-    /// range bound nor a facet value is set.
+    /// rulebooks and the [`DEFAULT_HIDDEN_KINDS`]: every other kind and
+    /// source is on, and neither a range bound nor a facet value is set.
     pub fn is_default_for(&self, use_2024: bool) -> bool {
         let excluded: HashSet<Box<str>> = ruleset_excluded_sources(use_2024)
             .iter()
             .copied()
             .map(|source| source.to_lowercase().into())
             .collect();
-        self.hidden_kinds.is_empty()
+        self.hidden_kinds == HashSet::from(DEFAULT_HIDDEN_KINDS)
             && self.hidden_sources == excluded
             && self.ranges.is_empty()
             && self.facets.is_empty()
@@ -318,6 +328,16 @@ impl Filters {
         if !self.hidden_sources.remove(&source) {
             self.hidden_sources.insert(source);
         }
+    }
+
+    /// Switches off exactly the [`DEFAULT_HIDDEN_KINDS`].
+    pub fn set_default_kinds(&mut self) {
+        self.hidden_kinds = DEFAULT_HIDDEN_KINDS.into_iter().collect();
+    }
+
+    /// Whether exactly the [`DEFAULT_HIDDEN_KINDS`] are off.
+    pub fn kinds_default(&self) -> bool {
+        self.hidden_kinds == HashSet::from(DEFAULT_HIDDEN_KINDS)
     }
 
     pub fn set_all_kinds(&mut self, shown: bool) {

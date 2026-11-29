@@ -464,6 +464,14 @@ fn FilterPanel() -> Element {
                                     },
                                 }
                             }
+                            ListAction {
+                                label: "default",
+                                title: "Show every kind but recipes, crochet patterns, decks and cards",
+                                pressed: current.kinds_default(),
+                                onclick: move |_| {
+                                    filters.write().set_default_kinds();
+                                },
+                            }
                         }
                     }
                     FilterRow { label: "Sources",
