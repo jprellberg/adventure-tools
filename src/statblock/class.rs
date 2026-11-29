@@ -112,9 +112,7 @@ pub fn render_subclass(sub: &Other, header: Element, ctx: RenderCtx) -> Element 
             {progressions(extra, ctx)}
             {divider()}
             {class_table(extra.get("subclassTableGroups"), &[], ctx)}
-            for feature in features {
-                {render_feature(feature, ctx)}
-            }
+            {features_by_level(&features, ctx)}
             if let Some(spells) = extra.get("additionalSpells") {
                 {additional_spells(spells, ctx)}
             }
@@ -480,21 +478,29 @@ fn feature_list(class_name: &str, class_source: &str, refs: &[FeatureRef], ctx: 
             })
         })
         .collect();
+    features_by_level(&features, ctx)
+}
+
+/// Features, sorted by level, under one heading band per level.
+fn features_by_level(features: &[&ClassFeature], ctx: RenderCtx) -> Element {
     rsx! {
-        for feature in features {
-            {render_feature(feature, ctx)}
+        for group in features.chunk_by(|a, b| a.level == b.level) {
+            section { key: "{group[0].level}", class: "mt-2",
+                h4 { class: "border-b border-gray-300 bg-gray-100 px-1 text-xs font-semibold tracking-wide text-gray-700 uppercase",
+                    "Level {group[0].level}"
+                }
+                for feature in group {
+                    {render_feature(feature, ctx)}
+                }
+            }
         }
     }
 }
 
 fn render_feature(feature: &ClassFeature, ctx: RenderCtx) -> Element {
     rsx! {
-        div { key: "{feature.name}|{feature.level}", class: "mb-1.5",
-            h5 { class: "mt-1.5 text-sm font-semibold leading-tight",
-                {render_inline(&feature.name, ctx)}
-                " "
-                span { class: "text-xs font-normal text-gray-500", "(Level {feature.level})" }
-            }
+        div { key: "{feature.name}", class: "mb-1.5",
+            h5 { class: "mt-1 text-sm font-semibold leading-tight", {render_inline(&feature.name, ctx)} }
             {render_entries(&feature.entries, ctx.with_depth(2))}
         }
     }
