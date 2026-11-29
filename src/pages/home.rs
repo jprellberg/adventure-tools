@@ -100,6 +100,11 @@ fn entities(
     dragged: Option<Signal<Option<PinId>>>,
 ) -> Element {
     let as_rows = CardSize::single_column(viewport) || (dragged.is_none() && items.len() > MAX_RESULT_CARDS);
+    if as_rows && dragged.is_none() {
+        return rsx! {
+            ResultRows { items: items.to_vec() }
+        };
+    }
     let size = (!as_rows).then(|| CardSize::fitting(items.len(), viewport));
     let class = match size {
         Some(_) => "flex flex-wrap justify-center gap-4",
@@ -109,6 +114,51 @@ fn entities(
         div { class,
             for (kind , source , name) in items.iter().cloned() {
                 GridItem { key: "{kind}|{source}|{name}", kind, source, name, size, dragged }
+            }
+        }
+    }
+}
+
+/// How many result rows are rendered at first, and added each time the end
+/// of the list comes into view: a filtered list can hold tens of thousands
+/// of entities, far too many to render at once.
+const ROWS_PER_PAGE: usize = 100;
+
+/// Search results as one-line rows, rendered a page at a time as the list
+/// is scrolled.
+#[component]
+fn ResultRows(items: Vec<(EntityKind, String, String)>) -> Element {
+    let mut shown = use_signal(|| ROWS_PER_PAGE);
+    // A new list starts with its first page again.
+    use_effect(use_reactive!(|items| {
+        let _ = items;
+        shown.set(ROWS_PER_PAGE);
+    }));
+    let more = items.len() > shown();
+    rsx! {
+        div { class: "mx-auto w-full max-w-xl",
+            for (kind , source , name) in items.iter().take(shown()).cloned() {
+                GridItem {
+                    key: "{kind}|{source}|{name}",
+                    kind,
+                    source,
+                    name,
+                    size: None,
+                    dragged: None,
+                }
+            }
+            if more {
+                // A new element per page: observed afresh, it reports at once
+                // whether it is in view, even if it never left it.
+                div {
+                    key: "more-{shown}",
+                    class: "h-8",
+                    onvisible: move |evt: VisibleEvent| {
+                        if evt.is_intersecting().unwrap_or(false) {
+                            shown += ROWS_PER_PAGE;
+                        }
+                    },
+                }
             }
         }
     }
