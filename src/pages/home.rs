@@ -85,16 +85,22 @@ pub fn ResultsPage(query: ReadSignal<String>) -> Element {
     }
 }
 
-/// The given entities as a grid of cards, or - in single-column windows,
-/// where cards would show hardly more than one at a time - as a list of
-/// one-line rows. With `dragged` (the pin being dragged), they are pins that
-/// can be dragged into another order.
+/// How many search results are shown as cards at most; more are listed as
+/// one-line rows, which take far less room to scan.
+const MAX_RESULT_CARDS: usize = 12;
+
+/// The given entities as a grid of cards, or as a list of one-line rows in
+/// single-column windows (where cards would show hardly more than one at a
+/// time) and for more than [`MAX_RESULT_CARDS`] search results. With
+/// `dragged` (the pin being dragged), they are pins that can be dragged
+/// into another order.
 fn entities(
     items: &[(EntityKind, String, String)],
     viewport: Viewport,
     dragged: Option<Signal<Option<PinId>>>,
 ) -> Element {
-    let size = (!CardSize::single_column(viewport)).then(|| CardSize::fitting(items.len(), viewport));
+    let as_rows = CardSize::single_column(viewport) || (dragged.is_none() && items.len() > MAX_RESULT_CARDS);
+    let size = (!as_rows).then(|| CardSize::fitting(items.len(), viewport));
     let class = match size {
         Some(_) => "flex flex-wrap justify-center gap-4",
         None => "mx-auto w-full max-w-xl",

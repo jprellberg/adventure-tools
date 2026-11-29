@@ -5,7 +5,9 @@
 //!
 //! Everything a query compares against is lowercased once, when the
 //! library is loaded ([`SearchIndex`]), so a search allocates nothing per
-//! entity; only the best [`MAX_RESULTS`] matches are kept, in a bounded heap.
+//! entity; only the best [`MAX_RESULTS`] matches are kept, in a bounded heap
+//! (all of them when there is no query and the filters narrow the results
+//! down, so that a filtered list such as a class's spells is complete).
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
@@ -202,6 +204,59 @@ impl Default for Filters {
 }
 
 impl Filters {
+    /// The filters and the query a 5etools filter link
+    /// (`{@filter text|spells|class=wizard|level=1;2}`) stands for: only
+    /// `kind`, narrowed by the parameters the filter menu can express (a
+    /// spell's class and level, a monster's habitat and challenge rating, an
+    /// item's rarity) and a `search=` query; other parameters are ignored.
+    pub fn for_link(kind: EntityKind, params: &[String], index: &SearchIndex) -> (Filters, String) {
+        let mut filters = Filters::default();
+        filters.set_all_kinds(false);
+        filters.toggle_kind(kind);
+        let mut query = String::new();
+        for (key, values) in params.iter().filter_map(|p| p.split_once('=')) {
+            let key = key.to_lowercase().replace(' ', "");
+            // Values starting with "!" exclude rather than select.
+            let values: Vec<&str> = values
+                .split(';')
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.starts_with('!'))
+                .collect();
+            let mut select = |facet: Facet, name: &dyn Fn(&str) -> String| {
+                for value in &values {
+                    let name = name(value);
+                    if let Some(option) = index
+                        .facet_options(facet)
+                        .iter()
+                        .find(|o| o.eq_ignore_ascii_case(&name))
+                    {
+                        filters.toggle_facet(facet, &option.clone());
+                    }
+                }
+            };
+            match (kind, key.as_str()) {
+                (EntityKind::Spells, "class") => select(Facet::SpellClass, &|v| v.to_string()),
+                (EntityKind::Bestiary, "environment") => select(Facet::Habitat, &|v| habitat_name(v)),
+                (EntityKind::Items, "rarity") => select(Facet::Rarity, &|v| v.to_string()),
+                (EntityKind::Spells, "level") | (EntityKind::Bestiary, "challengerating") => {
+                    let scale = if kind == EntityKind::Spells {
+                        Scale::SpellLevel
+                    } else {
+                        Scale::Cr
+                    };
+                    let numbers: Vec<f64> = values.iter().filter_map(|v| cr_to_number(v)).collect();
+                    let min = numbers.iter().copied().reduce(f64::min);
+                    let max = numbers.iter().copied().reduce(f64::max);
+                    filters.set_range_bound(scale, false, min);
+                    filters.set_range_bound(scale, true, max);
+                }
+                (_, "search") => query = values.join(" "),
+                _ => {}
+            }
+        }
+        (filters, query)
+    }
+
     /// Whether nothing is filtered out beyond the [`DEFAULT_HIDDEN_KINDS`]:
     /// every other kind is on, and neither a range bound nor a facet value
     /// is set.
@@ -282,6 +337,20 @@ impl Filters {
 
     pub fn kind_shown(&self, kind: EntityKind) -> bool {
         !self.hidden_kinds.contains(&kind)
+    }
+
+    /// The only kind the filters let through, if there is one: the kind
+    /// the kind-specific filters restrict the results to, or the only kind
+    /// switched on.
+    pub fn single_kind(&self) -> Option<EntityKind> {
+        match self.facet_kinds()[..] {
+            [kind] => Some(kind),
+            [] => {
+                let mut shown = EntityKind::all().filter(|k| self.kind_shown(*k));
+                shown.next().filter(|_| shown.next().is_none())
+            }
+            _ => None,
+        }
     }
 
     pub fn toggle_kind(&mut self, kind: EntityKind) {
@@ -454,6 +523,11 @@ pub fn search<'a>(
         return Vec::new();
     }
 
+    let cap = if needles.is_empty() && !filters.is_default() {
+        usize::MAX
+    } else {
+        MAX_RESULTS
+    };
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
     for (i, entry) in index.entries.iter().enumerate() {
         if !filters.kind_shown(entry.kind)
@@ -497,7 +571,7 @@ pub fn search<'a>(
             name: &entry.name,
             entry: i,
         };
-        if best.len() < MAX_RESULTS {
+        if best.len() < cap {
             best.push(candidate);
         } else if best.peek().is_some_and(|worst| candidate < *worst) {
             best.pop();
@@ -505,7 +579,13 @@ pub fn search<'a>(
         }
     }
 
-    best.into_sorted_vec()
+    let mut chosen = best.into_sorted_vec();
+    // Spells alone are listed by level, monsters alone by CR, then by name.
+    if matches!(filters.single_kind(), Some(EntityKind::Spells | EntityKind::Bestiary)) {
+        let scale = |c: &Candidate| index.entries[c.entry].scale_value.unwrap_or(f64::INFINITY);
+        chosen.sort_by(|a, b| scale(a).total_cmp(&scale(b)).then_with(|| a.name.cmp(b.name)));
+    }
+    chosen
         .into_iter()
         .filter_map(|c| {
             let entry = &index.entries[c.entry];

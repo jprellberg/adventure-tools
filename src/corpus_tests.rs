@@ -891,3 +891,64 @@ fn unsourced_links_follow_the_ruleset() {
         .unwrap();
     assert_eq!(found.source(), "PHB");
 }
+
+/// A filter link (`{@filter wizard spell list|spells|class=wizard}`) stands
+/// for the filters it names, restricted to its kind.
+#[test]
+fn filter_links_set_the_filters_they_name() {
+    use crate::search::{Facet, Filters, Scale};
+    let lib = library();
+    let params = ["class=wizard".to_string(), "level=1;2".to_string()];
+    let (filters, query) = Filters::for_link(EntityKind::Spells, &params, &lib.search_index);
+    assert!(query.is_empty());
+    assert!(filters.facet_selected(Facet::SpellClass, "Wizard"));
+    assert_eq!(filters.range_bound(Scale::SpellLevel, false), Some(1.0));
+    assert_eq!(filters.range_bound(Scale::SpellLevel, true), Some(2.0));
+    let hits = crate::search::search(lib, "", &filters, &Default::default());
+    assert!(!hits.is_empty() && hits.iter().all(|h| h.kind == EntityKind::Spells));
+
+    let params = ["environment=forest".to_string(), "challenge rating=1/2".to_string()];
+    let (filters, _) = Filters::for_link(EntityKind::Bestiary, &params, &lib.search_index);
+    assert!(filters.facet_selected(Facet::Habitat, "Forest"));
+    assert_eq!(filters.range_bound(Scale::Cr, true), Some(0.5));
+}
+
+/// A filtered list with no query is complete, and spells alone are listed by
+/// level, monsters alone by challenge rating, then by name.
+#[test]
+fn filtered_lists_are_complete_and_ordered_by_their_scale() {
+    use crate::search::{Facet, Filters};
+    let lib = library();
+    let sources = crate::sources::SourceSelection::default();
+    let mut filters = Filters::default();
+    filters.set_all_kinds(false);
+    filters.toggle_kind(EntityKind::Bestiary);
+    let hits = crate::search::search(lib, "", &filters, &sources);
+    assert!(hits.len() > 60, "a filtered list isn't capped");
+    let crs: Vec<f64> = hits
+        .iter()
+        .filter_map(|h| match &h.entity {
+            crate::data::EntityRef::Monster(m) => {
+                m.cr.as_ref()
+                    .and_then(crate::statblock::format::cr_string)
+                    .and_then(|c| crate::statblock::format::cr_to_number(&c))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(crs.is_sorted(), "monsters are ordered by CR");
+
+    let mut filters = Filters::default();
+    filters.toggle_facet(Facet::SpellClass, "Wizard");
+    let hits = crate::search::search(lib, "", &filters, &sources);
+    let levels: Vec<i64> = hits
+        .iter()
+        .filter_map(|h| match &h.entity {
+            crate::data::EntityRef::Spell(s) => s.level.map(i64::from),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(levels.len(), hits.len());
+    assert!(levels.is_sorted(), "spells are ordered by level");
+    assert_eq!(levels.first(), Some(&0));
+}

@@ -156,9 +156,17 @@ fn render_tag(name: &str, args: &[String], ctx: RenderCtx) -> Element {
                 a { class: "text-blue-700 underline", href: "{url}", target: "_blank", rel: "noopener noreferrer", {text(args, 0, ctx)} }
             }
         }
-        "filter" | "5etools" | "5etoolsImg" | "5etoolsAudio" | "book" | "adventure" | "area" | "loader" => {
-            text(args, 0, ctx)
-        }
+        "filter" => match filter_page(arg(args, 1)) {
+            Some(kind) => rsx! {
+                FilterLink {
+                    label: arg(args, 0).to_string(),
+                    kind,
+                    params: args.get(2..).unwrap_or_default().to_vec(),
+                }
+            },
+            None => text(args, 0, ctx),
+        },
+        "5etools" | "5etoolsImg" | "5etoolsAudio" | "book" | "adventure" | "area" | "loader" => text(args, 0, ctx),
         "quickref" => match opt_arg(args, 3) {
             Some(display) => render_inline(display, ctx),
             None => text(args, 0, ctx),
@@ -356,6 +364,41 @@ fn item_property_link(args: &[String], ctx: RenderCtx) -> Element {
             ctx,
         ),
         None => rsx! { "{opt_arg(args, 2).unwrap_or(abbreviation)}" },
+    }
+}
+
+/// The kind a 5etools list page (`spells`, `bestiary`, `trapshazards`...)
+/// lists.
+fn filter_page(page: &str) -> Option<EntityKind> {
+    match page.to_lowercase().as_str() {
+        "trapshazards" => Some(EntityKind::Hazards),
+        "conditionsdiseases" => Some(EntityKind::Conditions),
+        page => page.parse().ok(),
+    }
+}
+
+/// A 5etools filter link (`{@filter wizard spell list|spells|class=wizard}`):
+/// opens the search results with the filters it stands for (see
+/// `Filters::for_link`) in place of the current ones.
+#[component]
+fn FilterLink(label: String, kind: EntityKind, params: Vec<String>) -> Element {
+    let library = use_context::<crate::state::LibrarySignal>();
+    let mut filters = use_context::<Signal<crate::search::Filters>>();
+    let mut search_input = use_context::<crate::SearchInput>().0;
+    let Some(lib) = library.read().clone() else {
+        return rsx! { "{label}" };
+    };
+    let (link_filters, query) = crate::search::Filters::for_link(kind, &params, &lib.search_index);
+    rsx! {
+        Link {
+            class: "cursor-pointer text-blue-700 underline decoration-dotted underline-offset-2 hover:decoration-solid",
+            to: crate::routes::Route::search(&query),
+            onclick: move |_| {
+                filters.set(link_filters.clone());
+                search_input.set(query.clone());
+            },
+            "{label}"
+        }
     }
 }
 

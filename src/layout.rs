@@ -75,12 +75,18 @@ fn SearchHeader() -> Element {
             filters_open.set(false);
         }
     }));
-    // The page the search results were opened from, which ESC returns to.
+    // The page the search results were opened from (by the search bar or a
+    // filter link), which ESC returns to: the last page shown that isn't
+    // the search results.
     let mut came_from = use_signal(|| Route::Home {});
-    let mut open_search = move || {
-        let route = router.current::<Route>();
+    let route = use_route::<Route>();
+    use_effect(use_reactive!(|route| {
         if route.view() != Some(View::Results) {
             came_from.set(route);
+        }
+    }));
+    let open_search = move || {
+        if router.current::<Route>().view() != Some(View::Results) {
             nav.push(Route::search(&search_input.peek()));
         }
     };
