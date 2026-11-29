@@ -1,63 +1,25 @@
 use dioxus::prelude::*;
 
-use crate::card::source_badge_classes;
-use crate::data::Library;
 use crate::pins::{PinList, Pins};
 use crate::render::{render_entity_preview, RenderCtx};
 use crate::routes::{EntityKind, Route, View};
 use crate::search::{Facet, Filters, Scale};
-use crate::sources::EnabledHomebrew;
 use crate::state::LibrarySignal;
-use crate::{EntityTarget, HoverSignal, LastDetail, Reload, ReloadRequest, SearchInput, UpdateAvailable, Use2024Rules};
+use crate::{HoverSignal, SearchInput, UpdateAvailable};
 
 /// How long to wait after the last keystroke before re-running the search:
 /// long enough that fast typing doesn't re-filter the whole corpus on every
 /// character, short enough to still feel immediate.
 const SEARCH_DEBOUNCE_MS: u32 = 150;
 
-/// The states of the view toggle: the view, its glyph and its tooltip.
-const VIEW_TOGGLES: [(View, &str, &str); 3] = [
-    (View::Results, "≡", "Search results"),
-    (View::Pins, "📌", "Pinned entities"),
-    (View::Detail, "▢", "Entity detail"),
-];
-
-/// The classes of a view toggle segment that is selected or not.
-fn view_toggle_state(on: bool) -> &'static str {
-    if on {
-        "bg-gray-100 text-gray-900"
-    } else {
-        "bg-white text-gray-400 hover:text-gray-600"
-    }
-}
-
-/// The entity the detail view shows. A book's page counts as showing the
-/// book.
-fn shown_detail(route: &Route, library: Option<&Library>) -> Option<EntityTarget> {
-    match route {
-        Route::Book { source, .. } => {
-            let book = library?.book(source)?;
-            Some(EntityTarget {
-                kind: EntityKind::Books,
-                source: book.source.clone(),
-                name: book.name.clone(),
-            })
-        }
-        Route::EntityDetail { detail } => detail.0.clone(),
-        _ => None,
-    }
-}
-
 /// Keeps the app state and the address in step whenever the route changes:
 /// the pinned view's address spells out the current pins (rewritten in place
-/// whenever they change), a search address puts its query into the search
-/// bar, and the detail view's entity is kept for the way back to it.
+/// whenever they change), and a search address puts its query into the
+/// search bar.
 fn follow_route() {
     let route = use_route::<Route>();
     let nav = use_navigator();
     let pins = PinList(use_context::<Pins>().list.read().clone());
-    let library = use_context::<LibrarySignal>();
-    let mut last_detail = use_context::<LastDetail>().0;
     let mut search_input = use_context::<SearchInput>().0;
     use_effect(use_reactive!(|route, pins| {
         if route.view() == Some(View::Pins) {
@@ -68,15 +30,10 @@ fn follow_route() {
         }
     }));
     use_effect(use_reactive!(|route| {
-        match &route {
-            Route::Search { query } if *search_input.peek() != query.0 => search_input.set(query.0.clone()),
-            Route::EntityDetail { .. } | Route::Book { .. } => {
-                let detail = shown_detail(&route, library.peek().as_deref());
-                if *last_detail.peek() != detail {
-                    last_detail.set(detail);
-                }
+        if let Route::Search { query } = &route {
+            if *search_input.peek() != query.0 {
+                search_input.set(query.0.clone());
             }
-            _ => {}
         }
     }));
 }
@@ -97,16 +54,17 @@ pub fn RootLayout() -> Element {
 
 /// The app's single search bar, fixed at the top of every
 /// route so it stays reachable - and stays focused - no matter where the
-/// user navigates. Typing while another view is showing jumps to the search
-/// results so the results it produces are visible immediately. The toggle
-/// to its left switches between the views.
+/// user navigates. Clicking or typing into it while another view is showing
+/// opens the search results so the results it produces are visible
+/// immediately; ESC or the clear button returns to the view they were
+/// opened from. The button to its left opens the pinned view, the one at
+/// its right end the sources (tinted blue while a data update is
+/// available, which the sources view offers).
 #[component]
 fn SearchHeader() -> Element {
     let mut search_input = use_context::<SearchInput>().0;
     let update_available = use_context::<Signal<UpdateAvailable>>();
-    let reload = use_context::<ReloadRequest>();
     let mut pins = use_context::<Pins>();
-    let last_detail = use_context::<LastDetail>().0;
     let mut filters_open = use_signal(|| false);
     let nav = use_navigator();
     let router = router();
@@ -117,20 +75,33 @@ fn SearchHeader() -> Element {
             filters_open.set(false);
         }
     }));
-    // The view the search results were opened from, which ESC returns to.
-    let mut came_from = use_signal(|| View::Pins);
-    let mut show = move |target: View| {
+    // The page the search results were opened from, which ESC returns to.
+    let mut came_from = use_signal(|| Route::Home {});
+    let mut open_search = move || {
         let route = router.current::<Route>();
-        if target == View::Results && route.view() != Some(View::Results) {
-            came_from.set(route.view().unwrap_or(View::Pins));
+        if route.view() != Some(View::Results) {
+            came_from.set(route);
+            nav.push(Route::search(&search_input.peek()));
         }
-        nav.push(match target {
-            View::Results => Route::search(&search_input.peek()),
-            View::Pins => Route::Pins {
-                pins: PinList(pins.list.peek().clone()),
-            },
-            View::Detail => Route::detail_of(last_detail.peek().clone()),
-        });
+    };
+    let view_button = |pressed: bool| {
+        if pressed {
+            "bg-gray-100"
+        } else {
+            "bg-white grayscale hover:grayscale-0"
+        }
+    };
+    let sources_state = if view == Some(View::Sources) {
+        "bg-gray-100"
+    } else if update_available().0 {
+        "border-blue-300 bg-blue-100 hover:border-blue-400"
+    } else {
+        view_button(false)
+    };
+    let sources_title = if update_available().0 {
+        "Sources - a data update is available"
+    } else {
+        "Sources"
     };
     // Bumped on every keystroke so a pending debounce task can tell it's
     // been superseded and skip committing its now-stale value.
@@ -138,8 +109,9 @@ fn SearchHeader() -> Element {
 
     // Instead of holding focus (which makes text unselectable), the search
     // input takes it back when the user types anywhere outside another text
-    // field - or, inside a filter list, that list's search field does.
-    // Escape anywhere goes to the search input.
+    // field - or, inside a filter list, that list's search field does, and
+    // on a page with a search field of its own (`data-page-search`), that
+    // field. Escape anywhere but in that field goes to the search input.
     use_hook(|| {
         document::eval(
             r#"
@@ -156,14 +128,16 @@ fn SearchHeader() -> Element {
                     const t = e.target;
                     if (!search || e.ctrlKey || e.metaKey || e.altKey) return;
                     if (e.key === "Escape") {
-                        if (t !== search) {
+                        if (t !== search && !(t.closest && t.closest("[data-page-search]"))) {
                             search.focus();
                             search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
                         }
                         return;
                     }
                     const list = (t.closest && t.closest("[data-filter-list]")) || (lastList && lastList.isConnected && lastList);
-                    const input = (list && list.querySelector(".filter-search")) || search;
+                    const input = (list && list.querySelector(".filter-search"))
+                        || document.querySelector("[data-page-search]")
+                        || search;
                     if (t === input) return;
                     const field = "input:not([type=checkbox]):not([type=range]), textarea, select, [contenteditable]";
                     if (t.closest && t.closest(field)) return;
@@ -175,22 +149,21 @@ fn SearchHeader() -> Element {
     });
 
     // Empties the search (Escape, or the clear button - there's no Escape
-    // key on a phone) and leaves the results for the view they were opened
+    // key on a phone) and leaves the results for the page they were opened
     // from.
     let mut clear = move || {
         search_input.set(String::new());
         debounce_generation.set(debounce_generation() + 1);
         if view == Some(View::Results) {
-            show(came_from());
+            nav.push(came_from());
         }
     };
 
     let filters = use_context::<Signal<Filters>>();
-    let rules = use_context::<Signal<Use2024Rules>>();
     let dots_state = if filters_open() {
         "bg-gray-100 text-gray-900"
-    } else if !filters.read().is_default_for(rules().0) {
-        // Something beyond the ruleset is filtered out.
+    } else if !filters.read().is_default() {
+        // Something is filtered out.
         "border-amber-400 bg-amber-100 text-amber-800"
     } else {
         "bg-white text-gray-600"
@@ -220,18 +193,17 @@ fn SearchHeader() -> Element {
         header { class: "fixed inset-x-0 top-0 z-40 flex items-start justify-center gap-1 px-4 py-2.5 {header_state}",
             div { class: "pointer-events-auto min-w-0 max-w-xl flex-1 rounded-2xl border p-1.5 {card_state}",
                 div { class: "flex items-center gap-2",
-                    div { class: "flex shrink-0 overflow-hidden rounded-full border border-gray-300",
-                        for (target, glyph, title) in VIEW_TOGGLES {
-                            button {
-                                key: "{glyph}",
-                                class: "h-[2.125rem] w-8 text-sm leading-none {view_toggle_state(view == Some(target))}",
-                                title,
-                                aria_label: title,
-                                aria_pressed: view == Some(target),
-                                onclick: move |_| show(target),
-                                "{glyph}"
-                            }
-                        }
+                    button {
+                        class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {view_button(view == Some(View::Pins))}",
+                        title: "Pinned entities",
+                        aria_label: "Pinned entities",
+                        aria_pressed: view == Some(View::Pins),
+                        onclick: move |_| {
+                            nav.push(Route::Pins {
+                                pins: PinList(pins.list.peek().clone()),
+                            });
+                        },
+                        "📌"
                     }
                     div { class: "relative min-w-0 flex-1",
                         input {
@@ -241,16 +213,12 @@ fn SearchHeader() -> Element {
                             value: "{search_input}",
                             id: "search-input",
                             autofocus: true,
-                            onclick: move |_| {
-                                if view != Some(View::Results) {
-                                    show(View::Results);
-                                }
-                            },
+                            onclick: move |_| open_search(),
                             oninput: move |evt| {
                                 let value = evt.value();
                                 search_input.set(value.clone());
                                 if view != Some(View::Results) {
-                                    show(View::Results);
+                                    open_search();
                                     return;
                                 }
                                 let generation = debounce_generation() + 1;
@@ -327,47 +295,36 @@ fn SearchHeader() -> Element {
                         },
                         _ => rsx! {},
                     }
+                    button {
+                        class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {sources_state}",
+                        title: sources_title,
+                        aria_label: sources_title,
+                        aria_pressed: view == Some(View::Sources),
+                        onclick: move |_| {
+                            nav.push(Route::Sources {});
+                        },
+                        "📚"
+                    }
                 }
                 if filters_open() {
                     FilterPanel {}
-                }
-            }
-            if update_available().0 {
-                button {
-                    class: "pointer-events-auto mt-1.5 shrink-0 rounded-full border border-blue-300 bg-blue-50 px-3 py-2 text-sm text-blue-700 hover:bg-blue-100",
-                    title: "A data update is available - click to download it",
-                    aria_label: "Update data",
-                    onclick: move |_| reload.send(Reload::Update),
-                    "⭯"
                 }
             }
         }
     }
 }
 
-/// The filter options below the search bar: a checkbox list each for the
-/// kinds and sources shown (the latter with the ruleset toggle, which
-/// switches the core rulebooks, followed by the homebrew sources, which
-/// are downloaded and loaded when switched on), and the kind-specific
-/// filters, each of which restricts the results to its own kind.
+/// The filter options below the search bar: a checkbox list of the kinds
+/// shown, and the kind-specific filters, each of which restricts the
+/// results to its own kind.
 #[component]
 fn FilterPanel() -> Element {
     let library = use_context::<LibrarySignal>();
-    let mut rules = use_context::<Signal<Use2024Rules>>();
     let mut filters = use_context::<Signal<Filters>>();
-    let mut homebrew = use_context::<EnabledHomebrew>().0;
-    let reload = use_context::<ReloadRequest>();
     let Some(lib) = library.read().clone() else {
         return rsx! {};
     };
     let current = filters.read().clone();
-    let official: Vec<Box<str>> = lib
-        .search_index
-        .sources
-        .iter()
-        .filter(|source| !lib.is_homebrew(source))
-        .cloned()
-        .collect();
 
     let kinds: Vec<SelectOption> = EntityKind::all()
         .map(|kind| SelectOption {
@@ -376,22 +333,6 @@ fn FilterPanel() -> Element {
             classes: Some(kind.badge_classes()),
             checked: current.kind_shown(kind),
         })
-        .collect();
-    let enabled = homebrew.read().clone();
-    let sources: Vec<SelectOption> = official
-        .iter()
-        .map(|source| SelectOption {
-            label: source.to_string(),
-            title: lib.source_full_name(source).map(str::to_string),
-            classes: Some(source_badge_classes(source)),
-            checked: current.source_shown(source),
-        })
-        .chain(lib.homebrew.iter().map(|source| SelectOption {
-            label: source.abbreviation.clone(),
-            title: Some(format!("{} (homebrew)", source.title)),
-            classes: Some(source_badge_classes(&source.code)),
-            checked: enabled.contains(&source.code.to_lowercase()),
-        }))
         .collect();
     let range_slider = |scale: Scale| {
         rsx! {
@@ -474,54 +415,6 @@ fn FilterPanel() -> Element {
                             }
                         }
                     }
-                    FilterRow { label: "Sources",
-                        MultiSelect {
-                            options: sources,
-                            on_toggle: {
-                                let lib = lib.clone();
-                                let official = official.clone();
-                                move |i: usize| {
-                                    if let Some(source) = official.get(i) {
-                                        filters.write().toggle_source(source);
-                                    } else if let Some(source) = lib.homebrew.get(i - official.len()) {
-                                        let code = source.code.to_lowercase();
-                                        homebrew
-                                            .with_mut(|enabled| {
-                                                if !enabled.remove(&code) {
-                                                    enabled.insert(code);
-                                                }
-                                            });
-                                        reload.send(Reload::Homebrew);
-                                    }
-                                }
-                            },
-                            for (shown, label) in [(true, "all"), (false, "none")] {
-                                ListAction {
-                                    key: "{label}",
-                                    label,
-                                    title: "Show {label} of the official sources",
-                                    onclick: {
-                                        let official = official.clone();
-                                        move |_| {
-                                            filters.write().set_all_sources(shown, &official);
-                                        }
-                                    },
-                                }
-                            }
-                            for (use_2024, label) in [(false, "2014"), (true, "2024")] {
-                                ListAction {
-                                    key: "{label}",
-                                    label,
-                                    title: "Show the {label} core rulebooks and hide the other edition's",
-                                    pressed: rules().0 == use_2024,
-                                    onclick: move |_| {
-                                        rules.set(Use2024Rules(use_2024));
-                                        filters.write().set_ruleset(use_2024);
-                                    },
-                                }
-                            }
-                        }
-                    }
                 }
                 div { class: "space-y-3",
                     FilterGroup { label: EntityKind::Bestiary.label(),
@@ -587,7 +480,7 @@ fn FilterRow(label: &'static str, children: Element) -> Element {
 /// ruleset); `pressed` marks the one in effect, and `active` tints a
 /// "clear" amber, like the filter button, while there is something to clear.
 #[component]
-fn ListAction(
+pub fn ListAction(
     label: &'static str,
     title: Option<String>,
     pressed: Option<bool>,
@@ -615,37 +508,54 @@ fn ListAction(
 
 /// One checkbox of a [`MultiSelect`].
 #[derive(Clone, PartialEq)]
-struct SelectOption {
-    label: String,
-    title: Option<String>,
+pub struct SelectOption {
+    pub label: String,
+    pub title: Option<String>,
     /// Shows the label as a tag with these classes rather than as plain text.
-    classes: Option<&'static str>,
-    checked: bool,
+    pub classes: Option<&'static str>,
+    pub checked: bool,
 }
 
-/// How many options a scrolling [`MultiSelect`] renders at first, and adds
-/// each time it is scrolled near the end.
-const LIST_PAGE: usize = 60;
+/// The height of a [`MultiSelect`] option in pixels (Tailwind `h-6`): fixed,
+/// so that a scrolling list can render only the options in view.
+const ROW_HEIGHT: f64 = 24.0;
+/// How many options a scrolling [`MultiSelect`] renders beyond those in
+/// view, above and below, so that scrolling doesn't show blank rows.
+const ROW_OVERSCAN: usize = 15;
 
 /// A scrolling list of checkboxes, filtered by what is typed into its
 /// search field, which typing anywhere in the list goes to; Enter toggles
 /// the first match. `on_toggle` gets the index of the option clicked;
 /// `columns` is a Tailwind `columns-*` class to lay the options out in
-/// several columns; `children` are [`ListAction`]s beside the search field.
+/// several columns; a list that scrolls is `max-h-40` high, or with `fill`
+/// takes the height left in its flex column; `children` are
+/// [`ListAction`]s beside the search field. With `page_search`, the search
+/// field is the page's own: it has the focus, typing anywhere on the page
+/// goes to it, and ESC clears it.
 #[component]
-fn MultiSelect(
+pub fn MultiSelect(
     options: Vec<SelectOption>,
     columns: Option<&'static str>,
+    fill: Option<bool>,
+    page_search: Option<bool>,
     on_toggle: EventHandler<usize>,
     children: Element,
 ) -> Element {
+    let page_search = page_search.unwrap_or(false);
+    let fill = fill.unwrap_or(false);
     // Options laid out in columns are few enough to show in full; a
     // height limit would overflow the columns sideways.
-    let layout = columns.map_or("max-h-40 overflow-y-auto".to_string(), |c| format!("{c} gap-0"));
+    let layout = match (columns, fill) {
+        (Some(c), _) => format!("{c} gap-0"),
+        (None, true) => "min-h-0 flex-1 overflow-y-auto".to_string(),
+        (None, false) => "max-h-40 overflow-y-auto".to_string(),
+    };
     let mut query = use_signal(String::new);
-    // A long list renders its options a page at a time, the next page once
-    // it is scrolled near the end.
-    let mut rendered = use_signal(|| LIST_PAGE);
+    // A scrolling list renders only the options in view, between spacers
+    // as high as the options above and below them, so that the scrollbar
+    // matches the whole list. The scroll offset and the height of the view,
+    // in pixels.
+    let mut viewport = use_signal(|| (0.0f64, 800.0f64));
     let needle = query().to_lowercase();
     let visible: Vec<(usize, SelectOption)> = options
         .iter()
@@ -657,11 +567,24 @@ fn MultiSelect(
         })
         .collect();
     let first_visible = visible.first().map(|(i, _)| *i);
-    let visible_count = visible.len();
+    let (shown, above, below) = if columns.is_some() {
+        (0..visible.len(), 0, 0)
+    } else {
+        let (top, height) = viewport();
+        // A list shortened (by its search field) is scrolled back as far as
+        // it now reaches, without a scroll event.
+        let top = top.min((visible.len() as f64 * ROW_HEIGHT - height).max(0.0));
+        let start = ((top / ROW_HEIGHT) as usize)
+            .saturating_sub(ROW_OVERSCAN)
+            .min(visible.len());
+        let end = (start + (height / ROW_HEIGHT) as usize + 2 * ROW_OVERSCAN).min(visible.len());
+        (start..end, start, visible.len() - end)
+    };
 
     rsx! {
         div {
             class: "rounded-lg border border-gray-200 bg-white",
+            class: if fill { "flex min-h-0 flex-1 flex-col" },
             "data-filter-list": true,
             div { class: "flex items-center gap-2 border-b border-gray-200 px-2 py-1",
                 input {
@@ -669,15 +592,35 @@ fn MultiSelect(
                     r#type: "text",
                     placeholder: "Type to filter…",
                     value: "{query}",
+                    "data-page-search": page_search.then_some("true"),
+                    onmounted: move |e| async move {
+                        if page_search {
+                            let _ = e.set_focus(true).await;
+                        }
+                    },
                     oninput: move |e| {
                         query.set(e.value());
-                        rendered.set(LIST_PAGE);
+                        // A new filter starts at the top of the list.
+                        viewport.write().0 = 0.0;
+                        document::eval(
+                            "document.activeElement?.closest('[data-filter-list]')?.querySelector('.overflow-y-auto')?.scrollTo(0, 0);",
+                        );
                     },
                     onkeydown: move |e| {
-                        if e.key() == Key::Enter {
-                            if let Some(i) = first_visible {
-                                on_toggle.call(i);
+                        match e.key() {
+                            Key::Enter => {
+                                if let Some(i) = first_visible {
+                                    on_toggle.call(i);
+                                }
                             }
+                            Key::Escape if page_search => {
+                                query.set(String::new());
+                                viewport.write().0 = 0.0;
+                                document::eval(
+                                    "document.querySelector('[data-page-search]')?.closest('[data-filter-list]')?.querySelector('.overflow-y-auto')?.scrollTo(0, 0);",
+                                );
+                            }
+                            _ => {}
                         }
                     },
                 }
@@ -687,15 +630,15 @@ fn MultiSelect(
                 class: "py-1 {layout}",
                 onscroll: move |e| {
                     let data = e.data();
-                    let remaining = data.scroll_height() as f64 - data.scroll_top() - data.client_height() as f64;
-                    if remaining < 200.0 && rendered() < visible_count {
-                        rendered += LIST_PAGE;
-                    }
+                    viewport.set((data.scroll_top(), data.client_height() as f64));
                 },
-                for (i, option) in visible.into_iter().take(if columns.is_some() { usize::MAX } else { rendered() }) {
+                if above > 0 {
+                    div { style: "height: {above as f64 * ROW_HEIGHT}px" }
+                }
+                for (i, option) in visible[shown].iter().cloned() {
                     label {
                         key: "{i}",
-                        class: "flex break-inside-avoid cursor-pointer items-center gap-2 px-2 py-0.5 text-xs hover:bg-gray-50",
+                        class: "flex h-6 break-inside-avoid cursor-pointer items-center gap-2 overflow-hidden whitespace-nowrap px-2 text-xs hover:bg-gray-50",
                         title: option.title.clone().unwrap_or_else(|| option.label.clone()),
                         input {
                             r#type: "checkbox",
@@ -714,6 +657,9 @@ fn MultiSelect(
                             span { class: "truncate text-gray-400", "{title}" }
                         }
                     }
+                }
+                if below > 0 {
+                    div { style: "height: {below as f64 * ROW_HEIGHT}px" }
                 }
                 if first_visible.is_none() {
                     p { class: "px-2 py-0.5 text-xs text-gray-400", "No matches" }

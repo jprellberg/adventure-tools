@@ -39,22 +39,27 @@ pub enum Reload {
     /// Downloads every update (the action behind the update icon button).
     Update,
     /// Downloads and loads the enabled homebrew sources, after the
-    /// selection changed.
+    /// selection changed, in the background.
     Homebrew,
 }
 
-/// Sends a message to load the library again, showing the loading screen.
+/// Sends a message to load the library again: an update behind the loading
+/// screen, the homebrew in the background (see [`HomebrewLoad`]).
 pub type ReloadRequest = Coroutine<Reload>;
+
+/// The library being loaded again in the background for the homebrew
+/// sources switched on or off, while the current one stays in use.
+#[derive(Clone, Copy, PartialEq)]
+pub struct HomebrewLoad {
+    pub busy: Signal<bool>,
+    /// What is being done, or why it failed; empty once it is done.
+    pub progress: Signal<String>,
+}
 
 /// The search bar's raw text, updated on every keystroke so the input
 /// itself never lags behind typing.
 #[derive(Clone, Copy, PartialEq)]
 pub struct SearchInput(pub Signal<String>);
-
-/// The entity the detail view showed last, which it shows again when the
-/// view toggle returns to it.
-#[derive(Clone, Copy, PartialEq)]
-pub struct LastDetail(pub Signal<Option<EntityTarget>>);
 
 /// Identifies one entity, wherever a signal needs to name "this one" rather
 /// than hold its rendered content.
@@ -72,13 +77,6 @@ pub struct EntityTarget {
 #[derive(Clone, Copy, PartialEq)]
 pub struct HoverSignal(pub Signal<Option<(EntityTarget, f64, f64)>>);
 
-/// Which ruleset's core rulebooks to show. `true` (the default) shows the
-/// 2024 revisions and hides their 2014 originals; `false` is the inverse.
-/// Every other source is
-/// unaffected - see `data::excluded_by_ruleset`.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Use2024Rules(pub bool);
-
 #[component]
 fn App() -> Element {
     let mut library = use_signal(|| None::<Rc<Library>>);
@@ -90,44 +88,52 @@ fn App() -> Element {
     use_context_provider(|| library);
     let pins = pins::Pins::provide();
     use_context_provider(|| SearchInput(Signal::new(String::new())));
-    use_context_provider(|| LastDetail(Signal::new(None)));
     use_context_provider(|| update_available);
     use_context_provider(|| HoverSignal(Signal::new(None)));
-    let mut rules = use_context_provider(|| Signal::new(Use2024Rules(true)));
-    let mut filters = use_context_provider(|| Signal::new(search::Filters::default()));
-    let mut homebrew = use_context_provider(|| sources::EnabledHomebrew(Signal::new(Default::default()))).0;
+    use_context_provider(|| Signal::new(search::Filters::default()));
+    let mut sources = use_context_provider(|| Signal::new(sources::SourceSelection::default()));
 
     // Stores the source selection whenever it changes, once the stored one
     // is loaded.
     let mut selection_loaded = use_signal(|| false);
     use_effect(move || {
-        let selection = sources::Selection {
-            use_2024: rules().0,
-            hidden: filters.read().hidden_sources().map(str::to_string).collect(),
-            homebrew: homebrew(),
-        };
+        let selection = sources();
         if selection_loaded() {
             spawn(async move { sources::save(&selection).await });
         }
     });
+    let homebrew = move || sources.peek().homebrew.clone();
+    let mut homebrew_load = use_context_provider(|| HomebrewLoad {
+        busy: Signal::new(false),
+        progress: Signal::new(String::new()),
+    });
 
     let reload: ReloadRequest = use_coroutine(move |mut rx: UnboundedReceiver<Reload>| async move {
         while let Some(reason) = rx.next().await {
-            loading.set(true);
-            let result = match reason {
-                Reload::Update => data::resync_and_reload(homebrew(), progress).await,
-                Reload::Homebrew => data::load_library(homebrew(), progress).await,
-            };
-            match result {
-                Ok(lib) => {
-                    library.set(Some(Rc::new(lib)));
-                    if reason == Reload::Update {
-                        update_available.set(UpdateAvailable(false));
+            match reason {
+                Reload::Update => {
+                    loading.set(true);
+                    match data::resync_and_reload(homebrew(), progress).await {
+                        Ok(lib) => {
+                            library.set(Some(Rc::new(lib)));
+                            update_available.set(UpdateAvailable(false));
+                        }
+                        Err(e) => load_error.set(Some(e)),
                     }
+                    loading.set(false);
                 }
-                Err(e) => load_error.set(Some(e)),
+                Reload::Homebrew => {
+                    homebrew_load.busy.set(true);
+                    match data::load_library(homebrew(), homebrew_load.progress).await {
+                        Ok(lib) => {
+                            library.set(Some(Rc::new(lib)));
+                            homebrew_load.progress.set(String::new());
+                        }
+                        Err(e) => homebrew_load.progress.set(format!("Loading the homebrew failed: {e}")),
+                    }
+                    homebrew_load.busy.set(false);
+                }
             }
-            loading.set(false);
         }
     });
     use_context_provider(|| reload);
@@ -135,9 +141,7 @@ fn App() -> Element {
     use_future(move || async move {
         pins.load().await;
         if let Some(selection) = sources::load().await {
-            rules.set(Use2024Rules(selection.use_2024));
-            filters.write().set_hidden_sources(selection.hidden);
-            homebrew.set(selection.homebrew);
+            sources.set(selection);
         }
         selection_loaded.set(true);
         match data::load_library(homebrew(), progress).await {

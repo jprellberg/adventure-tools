@@ -17,8 +17,9 @@ use crate::data::Library;
 use crate::model::entry::{AttackBlock, EntriesBlock, ListBlock, TableBlock};
 use crate::model::Entry;
 use crate::routes::EntityKind;
+use crate::sources::SourceSelection;
 use crate::statblock::format::{ability_full, capitalize, join_conjunct, str_at, strings_at};
-use crate::{HoverSignal, Use2024Rules};
+use crate::HoverSignal;
 
 pub use inline::render_inline;
 
@@ -37,25 +38,33 @@ pub struct RenderCtx<'a> {
     pub current: Option<(EntityKind, &'a str, &'a str)>,
     pub hover: HoverSignal,
     pub depth: i32,
-    /// The 2014/2024 toggle: which edition an unsourced link resolves to.
-    pub use_2024: bool,
+    /// The sources switched on, which an unsourced link prefers.
+    pub sources: Signal<SourceSelection>,
 }
 
 impl<'a> RenderCtx<'a> {
-    /// Reads the ruleset toggle from context, so a component building its
-    /// context re-renders when the toggle flips.
+    /// Reads the source selection from context, so a component building
+    /// its context re-renders when the selection changes.
     pub fn new(library: &'a Library, hover: HoverSignal) -> Self {
+        let sources = consume_context::<Signal<SourceSelection>>();
+        sources.read();
         RenderCtx {
             library,
             current: None,
             hover,
             depth: 1,
-            use_2024: consume_context::<Signal<Use2024Rules>>().read().0,
+            sources,
         }
     }
 
     pub fn with_depth(self, depth: i32) -> Self {
         RenderCtx { depth, ..self }
+    }
+
+    /// [`Library::find_preferring`] the sources switched on.
+    pub fn find(&self, kind: EntityKind, source: Option<&str>, name: &str) -> Option<crate::data::EntityRef<'a>> {
+        let sources = self.sources.peek();
+        self.library.find_preferring(kind, source, name, |s| sources.shown(s))
     }
 }
 
@@ -719,9 +728,7 @@ fn render_statblock_ref(o: &Map<String, Value>, ctx: RenderCtx) -> Element {
     let display = str_at(o, "displayName").unwrap_or(name);
     let embedded = inline::tag_kind(tag)
         .and_then(|kind| {
-            let found =
-                ctx.library
-                    .find_for_ruleset(kind, Some(source).filter(|s| !s.is_empty()), name, ctx.use_2024)?;
+            let found = ctx.find(kind, Some(source).filter(|s| !s.is_empty()), name)?;
             Some((kind, found))
         })
         .filter(|(kind, found)| {

@@ -13,14 +13,20 @@ use crate::state::LibrarySignal;
 use crate::viewport::Viewport;
 use crate::{EntityTarget, HoverSignal};
 
-/// The colors of a source's tag.
-pub fn source_badge_classes(source: &str) -> &'static str {
+/// The colors of a source's tag: the core rulebooks, the homebrew sources
+/// and every other source each have their own.
+pub fn source_badge_classes(source: &str, lib: &Library) -> &'static str {
     if is_base_source(source) {
         "bg-yellow-100 text-yellow-800 ring-1 ring-inset ring-yellow-300"
+    } else if lib.is_homebrew(source) {
+        HOMEBREW_BADGE
     } else {
         "bg-indigo-50 text-indigo-700"
     }
 }
+
+/// The colors of a homebrew source's tag.
+pub const HOMEBREW_BADGE: &str = "bg-teal-50 text-teal-700 ring-1 ring-inset ring-teal-200";
 
 /// The kind + source tag pair shown inline after an entity's title; they
 /// wrap along with the title text. The three core rulebooks get
@@ -28,7 +34,7 @@ pub fn source_badge_classes(source: &str) -> &'static str {
 /// them; every source tag's tooltip names its sourcebook in full where
 /// known.
 pub fn kind_source_tags(kind: EntityKind, source: &str, lib: &Library) -> Element {
-    let source_classes = source_badge_classes(source);
+    let source_classes = source_badge_classes(source, lib);
     let source_title = lib.source_full_name(source).unwrap_or(source).to_string();
     rsx! {
         span { class: "ml-1.5 rounded px-1.75 py-0.5 align-middle text-[10px] font-medium uppercase tracking-wide {kind.badge_classes()}",

@@ -7,14 +7,16 @@ use crate::card::{CardSize, EntityCard, EntityRow};
 use crate::pins::{PinId, Pins};
 use crate::routes::EntityKind;
 use crate::search::{self, Filters};
+use crate::sources::SourceSelection;
 use crate::state::LibrarySignal;
 use crate::viewport::Viewport;
 
-/// The pinned entities, whatever the filters say. They are reordered by
-/// dragging them.
+/// The pinned entities of the sources switched on, whatever the filters
+/// say. They are reordered by dragging them.
 #[component]
 pub fn PinnedPage() -> Element {
     let library = use_context::<LibrarySignal>();
+    let sources = use_context::<Signal<SourceSelection>>();
     let pins = use_context::<Pins>();
     let viewport = use_context::<Signal<Viewport>>();
     let dragged = use_signal(|| None::<PinId>);
@@ -35,6 +37,7 @@ pub fn PinnedPage() -> Element {
         .read()
         .iter()
         .filter_map(|id| lib.pinned(*id))
+        .filter(|(_, entity)| sources.read().shown(entity.source()))
         .map(|(kind, entity)| (kind, entity.source().to_string(), entity.name().to_string()))
         .collect();
     rsx! {
@@ -48,14 +51,15 @@ pub fn PinnedPage() -> Element {
 pub fn ResultsPage(query: ReadSignal<String>) -> Element {
     let library = use_context::<LibrarySignal>();
     let filters = use_context::<Signal<Filters>>();
+    let sources = use_context::<Signal<SourceSelection>>();
     let viewport = use_context::<Signal<Viewport>>();
-    // The hits are recomputed only when the query, the filters
+    // The hits are recomputed only when the query, the filters, the sources
     // or the library change, not on every render of this page.
     let hits = use_memo(move || {
         let Some(lib) = library.read().clone() else {
             return Vec::new();
         };
-        search::search(&lib, &query.read(), &filters.read())
+        search::search(&lib, &query.read(), &filters.read(), &sources.read())
             .into_iter()
             .map(|hit| (hit.kind, hit.entity.source().to_string(), hit.entity.name().to_string()))
             .collect::<Vec<_>>()

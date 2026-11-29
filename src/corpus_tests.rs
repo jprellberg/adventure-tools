@@ -799,25 +799,25 @@ fn snapshot_round_trips_the_library() {
     assert_eq!(original.books.len(), restored.books.len());
     // The search index isn't stored; decoding rebuilds it.
     assert_eq!(
-        crate::search::search(original, "ghoul", &Default::default()).len(),
-        crate::search::search(&restored, "ghoul", &Default::default()).len()
+        crate::search::search(original, "ghoul", &Default::default(), &Default::default()).len(),
+        crate::search::search(&restored, "ghoul", &Default::default(), &Default::default()).len()
     );
 }
 
 #[test]
 fn search_ranks_and_caps_results() {
-    let hits = crate::search::search(library(), "a", &Default::default());
+    let hits = crate::search::search(library(), "a", &Default::default(), &Default::default());
     assert_eq!(hits.len(), 60, "a broad query is capped");
 
-    let hits = crate::search::search(library(), "ghoul", &Default::default());
+    let hits = crate::search::search(library(), "ghoul", &Default::default(), &Default::default());
     let names: Vec<&str> = hits.iter().map(|h| h.entity.name()).collect();
     assert_eq!(names[0], "Ghoul", "an exact name match ranks first: {names:?}");
     assert!(hits
         .iter()
-        .all(|h| !crate::data::excluded_by_ruleset(h.entity.source(), true)));
+        .all(|h| crate::sources::SourceSelection::default().shown(h.entity.source())));
 
     // Book rules are found by their name.
-    let hits = crate::search::search(library(), "conditions", &Default::default());
+    let hits = crate::search::search(library(), "conditions", &Default::default(), &Default::default());
     assert!(
         hits.first()
             .is_some_and(|h| h.kind == EntityKind::Rules && h.entity.name() == "Conditions"),
@@ -825,7 +825,7 @@ fn search_ranks_and_caps_results() {
     );
 
     // Keywords: a subclass is found through its class name.
-    let hits = crate::search::search(library(), "champion fighter", &Default::default());
+    let hits = crate::search::search(library(), "champion fighter", &Default::default(), &Default::default());
     assert!(hits.iter().any(|h| h.entity.name() == "Champion"));
 
     // Class and subclass features are entities of their own.
@@ -839,7 +839,7 @@ fn search_ranks_and_caps_results() {
             "Ability Score Improvement (Bard 4)",
         ),
     ] {
-        let hits = crate::search::search(library(), query, &Default::default());
+        let hits = crate::search::search(library(), query, &Default::default(), &Default::default());
         assert!(
             hits.iter().any(|h| h.kind == kind && h.entity.name() == name),
             "{query} finds {name}"
@@ -847,7 +847,7 @@ fn search_ranks_and_caps_results() {
     }
 
     // Without words everything matches, alphabetically.
-    let hits = crate::search::search(library(), "   ", &Default::default());
+    let hits = crate::search::search(library(), "   ", &Default::default(), &Default::default());
     assert_eq!(hits.len(), 60);
     let names: Vec<String> = hits.iter().map(|h| h.entity.name().to_lowercase()).collect();
     assert!(names.is_sorted(), "{names:?}");
@@ -873,19 +873,21 @@ fn pin_ids_are_unique() {
     }
 }
 
-/// Unsourced links (`{@condition charmed}`) follow the ruleset toggle.
+/// Unsourced links (`{@condition charmed}`) prefer the sources switched on.
 #[test]
 fn unsourced_links_follow_the_ruleset() {
     let lib = library();
     for (use_2024, expected) in [(true, "XPHB"), (false, "PHB")] {
+        let mut sources = crate::sources::SourceSelection::default();
+        sources.set_ruleset(use_2024);
         let found = lib
-            .find_for_ruleset(EntityKind::Conditions, None, "charmed", use_2024)
+            .find_preferring(EntityKind::Conditions, None, "charmed", |s| sources.shown(s))
             .expect("Charmed exists");
         assert_eq!(found.source(), expected);
     }
     // An explicit source always wins.
     let found = lib
-        .find_for_ruleset(EntityKind::Conditions, Some("PHB"), "charmed", true)
+        .find_preferring(EntityKind::Conditions, Some("PHB"), "charmed", |_| false)
         .unwrap();
     assert_eq!(found.source(), "PHB");
 }

@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::data::{is_base_source, ruleset_excluded_sources, EntityRef, Library};
+use crate::data::{is_base_source, EntityRef, Library};
 use crate::routes::EntityKind;
+use crate::sources::SourceSelection;
 use crate::statblock::format::{cr_string, cr_to_number, habitat_name, title_case};
 
 pub struct SearchHit<'a> {
@@ -176,16 +177,13 @@ const DEFAULT_HIDDEN_KINDS: [EntityKind; 4] = [
     EntityKind::Cards,
 ];
 
-/// What the filter menu lets through: the kinds and sources not switched
-/// off, a range per scale and, per facet, the selected values. The default
-/// is the 2024 ruleset: the 2014 core rulebooks and the
-/// [`DEFAULT_HIDDEN_KINDS`] are off, everything else is on, and neither a
+/// What the filter menu lets through: the kinds not switched off, a range
+/// per scale and, per facet, the selected values. By default the
+/// [`DEFAULT_HIDDEN_KINDS`] are off, every other kind is on, and neither a
 /// range bound nor a facet value is set.
 #[derive(Clone, PartialEq)]
 pub struct Filters {
     hidden_kinds: HashSet<EntityKind>,
-    /// Lowercased source codes.
-    hidden_sources: HashSet<Box<str>>,
     /// The lowest and highest value shown on each scale; `None` leaves that
     /// end open. Only scales with a bound set are present.
     ranges: BTreeMap<Scale, [Option<f64>; 2]>,
@@ -195,42 +193,20 @@ pub struct Filters {
 
 impl Default for Filters {
     fn default() -> Self {
-        let mut filters = Filters {
+        Filters {
             hidden_kinds: DEFAULT_HIDDEN_KINDS.into_iter().collect(),
-            hidden_sources: HashSet::new(),
             ranges: BTreeMap::new(),
             facets: BTreeMap::new(),
-        };
-        filters.set_ruleset(true);
-        filters
+        }
     }
 }
 
 impl Filters {
-    /// Switches off the core rulebooks of the other edition and on those of
-    /// the selected one; every other source keeps its state.
-    pub fn set_ruleset(&mut self, use_2024: bool) {
-        for source in ruleset_excluded_sources(use_2024) {
-            self.hidden_sources.insert(source.to_lowercase().into());
-        }
-        for source in ruleset_excluded_sources(!use_2024) {
-            self.hidden_sources.remove(source.to_lowercase().as_str());
-        }
-    }
-
-    /// Whether nothing is filtered out beyond the other edition's core
-    /// rulebooks and the [`DEFAULT_HIDDEN_KINDS`]: every other kind and
-    /// source is on, and neither a range bound nor a facet value is set.
-    pub fn is_default_for(&self, use_2024: bool) -> bool {
-        let excluded: HashSet<Box<str>> = ruleset_excluded_sources(use_2024)
-            .iter()
-            .copied()
-            .map(|source| source.to_lowercase().into())
-            .collect();
-        self.hidden_kinds == HashSet::from(DEFAULT_HIDDEN_KINDS)
-            && self.hidden_sources == excluded
-            && self.ranges.is_empty()
-            && self.facets.is_empty()
+    /// Whether nothing is filtered out beyond the [`DEFAULT_HIDDEN_KINDS`]:
+    /// every other kind is on, and neither a range bound nor a facet value
+    /// is set.
+    pub fn is_default(&self) -> bool {
+        self.kinds_default() && self.ranges.is_empty() && self.facets.is_empty()
     }
 
     /// The kinds the ranges and the selected facet values restrict the
@@ -308,25 +284,9 @@ impl Filters {
         !self.hidden_kinds.contains(&kind)
     }
 
-    /// `source` must be lowercased.
-    fn source_shown_lowercased(&self, source: &str) -> bool {
-        !self.hidden_sources.contains(source)
-    }
-
-    pub fn source_shown(&self, source: &str) -> bool {
-        self.source_shown_lowercased(&source.to_lowercase())
-    }
-
     pub fn toggle_kind(&mut self, kind: EntityKind) {
         if !self.hidden_kinds.remove(&kind) {
             self.hidden_kinds.insert(kind);
-        }
-    }
-
-    pub fn toggle_source(&mut self, source: &str) {
-        let source: Box<str> = source.to_lowercase().into();
-        if !self.hidden_sources.remove(&source) {
-            self.hidden_sources.insert(source);
         }
     }
 
@@ -345,24 +305,6 @@ impl Filters {
             HashSet::new()
         } else {
             EntityKind::all().collect()
-        };
-    }
-
-    /// The lowercased codes of the sources switched off.
-    pub fn hidden_sources(&self) -> impl Iterator<Item = &str> {
-        self.hidden_sources.iter().map(|s| &**s)
-    }
-
-    /// Switches off exactly the given (lowercased) sources.
-    pub fn set_hidden_sources(&mut self, sources: impl IntoIterator<Item = String>) {
-        self.hidden_sources = sources.into_iter().map(Box::from).collect();
-    }
-
-    pub fn set_all_sources(&mut self, shown: bool, sources: &[Box<str>]) {
-        self.hidden_sources = if shown {
-            HashSet::new()
-        } else {
-            sources.iter().map(|s| s.to_lowercase().into()).collect()
         };
     }
 }
@@ -496,10 +438,15 @@ struct Candidate<'a> {
 /// somewhere, not necessarily in the same field. Ranked by summed match cost
 /// (lower is better - see [`fuzzy_cost`]), then alphabetically; a query
 /// without words matches everything, so the first entities alphabetically
-/// are listed. `filters` hides the kinds and sources switched off in the
-/// filter menu and, while facet values are selected, every entity of
-/// another kind or without the selected values.
-pub fn search<'a>(library: &'a Library, query: &str, filters: &Filters) -> Vec<SearchHit<'a>> {
+/// are listed. `filters` hides the kinds switched off in the filter menu
+/// and, while facet values are selected, every entity of another kind or
+/// without the selected values; `sources` hides the sources switched off.
+pub fn search<'a>(
+    library: &'a Library,
+    query: &str,
+    filters: &Filters,
+    sources: &SourceSelection,
+) -> Vec<SearchHit<'a>> {
     let needles: Vec<Needle> = query.split_whitespace().map(Needle::new).collect();
     let index = &library.search_index;
     let facet_kinds = filters.facet_kinds();
@@ -510,7 +457,7 @@ pub fn search<'a>(library: &'a Library, query: &str, filters: &Filters) -> Vec<S
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
     for (i, entry) in index.entries.iter().enumerate() {
         if !filters.kind_shown(entry.kind)
-            || !filters.source_shown_lowercased(&entry.source)
+            || !sources.shown(&entry.source)
             || facet_kinds.first().is_some_and(|kind| *kind != entry.kind)
             || !filters.facets_admit(&entry.facets)
             || !filters.ranges_admit(entry.scale_value)
@@ -638,17 +585,15 @@ mod tests {
     }
 
     #[test]
-    fn filters_are_default_until_changed_beyond_the_ruleset() {
+    fn filters_are_default_until_changed() {
         let mut filters = Filters::default();
-        assert!(filters.is_default_for(true));
-        assert!(!filters.is_default_for(false));
-        filters.set_ruleset(false);
-        assert!(filters.is_default_for(false));
-        filters.toggle_source("MPMM");
-        assert!(!filters.is_default_for(false));
-        filters.toggle_source("MPMM");
+        assert!(filters.is_default());
         filters.toggle_kind(EntityKind::Spells);
-        assert!(!filters.is_default_for(false));
+        assert!(!filters.is_default());
+        filters.set_all_kinds(true);
+        assert!(!filters.is_default());
+        filters.set_default_kinds();
+        assert!(filters.is_default());
     }
 
     #[test]
@@ -658,13 +603,13 @@ mod tests {
         assert_eq!(filters.facet_kinds(), [EntityKind::Bestiary]);
         filters.toggle_facet(Facet::Habitat, "Forest");
         assert_eq!(filters.facet_kinds(), [EntityKind::Bestiary]);
-        assert!(!filters.is_default_for(true));
+        assert!(!filters.is_default());
         filters.set_range_bound(Scale::SpellLevel, true, Some(3.0));
         assert_eq!(filters.facet_kinds(), [EntityKind::Bestiary, EntityKind::Spells]);
         filters.set_range_bound(Scale::Cr, false, None);
         filters.clear_range(Scale::SpellLevel);
         filters.clear_facet(Facet::Habitat);
-        assert!(filters.is_default_for(true));
+        assert!(filters.is_default());
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::layout::RootLayout;
 use crate::pages::book::BookPage;
 use crate::pages::entity_detail::EntityDetailPage;
 use crate::pages::home::{PinnedPage, ResultsPage};
+use crate::pages::sources::SourcesPage;
 use crate::pins::PinList;
 use crate::EntityTarget;
 
@@ -270,13 +271,14 @@ impl<'de> serde::Deserialize<'de> for EntityKind {
     }
 }
 
-/// Which of the three views the page shows: the search results, the pinned
-/// entities or a single entity in full.
+/// Which view the page shows: the search results, the pinned entities, a
+/// single entity in full or the list of sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Results,
     Pins,
     Detail,
+    Sources,
 }
 
 /// The entity the segments of a detail route name (`kind/source/name`), if
@@ -356,6 +358,8 @@ pub enum Route {
     EntityDetail { detail: DetailSegments },
     #[route("/books/:source/:..section")]
     Book { source: String, section: Vec<String> },
+    #[route("/sources")]
+    Sources {},
     #[end_layout]
     #[route("/:..segments")]
     NotFound { segments: Vec<String> },
@@ -391,6 +395,7 @@ impl Route {
             Route::Home {} | Route::Pins { .. } => Some(View::Pins),
             Route::Search { .. } => Some(View::Results),
             Route::EntityDetail { .. } | Route::Book { .. } => Some(View::Detail),
+            Route::Sources {} => Some(View::Sources),
             Route::NotFound { .. } => None,
         }
     }
@@ -430,6 +435,13 @@ fn EntityDetail(detail: DetailSegments) -> Element {
 fn Book(source: String, section: Vec<String>) -> Element {
     rsx! {
         BookPage { source, section }
+    }
+}
+
+#[component]
+fn Sources() -> Element {
+    rsx! {
+        SourcesPage {}
     }
 }
 
@@ -481,6 +493,7 @@ mod tests {
             },
             Route::detail_of(None),
             Route::detail_of(Some(ghoul.clone())),
+            Route::Sources {},
         ] {
             assert_eq!(route.to_string().parse::<Route>().unwrap(), route, "{route}");
         }

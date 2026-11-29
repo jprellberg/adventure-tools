@@ -367,7 +367,7 @@ fn link_to(kind: EntityKind, name: &str, source: Option<&str>, display: &str, ct
     if name.is_empty() {
         return rsx! {};
     }
-    let Some(found) = ctx.library.find_for_ruleset(kind, source, name, ctx.use_2024) else {
+    let Some(found) = ctx.find(kind, source, name) else {
         return render_inline(display, ctx);
     };
     let target = EntityTarget {

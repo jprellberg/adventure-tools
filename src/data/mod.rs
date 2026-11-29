@@ -256,28 +256,24 @@ impl Library {
     }
 
     /// [`Self::find_ci`] for link markup: with no explicit `source`, a match
-    /// from a book the ruleset toggle hides (a 2014 core rulebook under 2024
-    /// rules, ...) loses to one it shows, falling back to the hidden one
-    /// only when it's the sole match.
-    pub fn find_for_ruleset(
+    /// from a source that is switched off (a 2014 core rulebook under 2024
+    /// rules, ...) loses to one from a source that is `shown`, falling back
+    /// to the hidden one only when it's the sole match.
+    pub fn find_preferring(
         &self,
         kind: EntityKind,
         source: Option<&str>,
         name: &str,
-        use_2024: bool,
+        shown: impl Fn(&str) -> bool,
     ) -> Option<EntityRef<'_>> {
         let mut matches = self.entities_of(kind).filter(|e| {
             e.name().eq_ignore_ascii_case(name) && source.is_none_or(|s| e.source().eq_ignore_ascii_case(s))
         });
         let first = matches.next()?;
-        if source.is_some() || !excluded_by_ruleset(first.source(), use_2024) {
+        if source.is_some() || shown(first.source()) {
             return Some(first);
         }
-        Some(
-            matches
-                .find(|e| !excluded_by_ruleset(e.source(), use_2024))
-                .unwrap_or(first),
-        )
+        Some(matches.find(|e| shown(e.source())).unwrap_or(first))
     }
 
     /// The book printed under `source`.
@@ -327,17 +323,8 @@ pub fn is_base_source(code: &str) -> bool {
     )
 }
 
-/// Whether `source` should be hidden under the given 2014/2024 rules
-/// selection (the ruleset toggle). Only the core rulebooks
-/// have both a 2014 and a 2024 edition in the corpus; every other source is shown regardless of the
-/// toggle.
-pub fn excluded_by_ruleset(source: &str, use_2024: bool) -> bool {
-    ruleset_excluded_sources(use_2024)
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case(source))
-}
-
-/// The core rulebooks the given ruleset selection hides.
+/// The core rulebooks the given 2014/2024 ruleset selection hides. Only the
+/// core rulebooks have both a 2014 and a 2024 edition in the corpus.
 pub fn ruleset_excluded_sources(use_2024: bool) -> &'static [&'static str] {
     if use_2024 {
         &["PHB", "DMG", "MM"]
@@ -436,29 +423,4 @@ pub async fn load_book(path: &str, id: &str) -> Result<Vec<Value>, String> {
         .ok_or_else(|| format!("{path} missing from the local data cache"))?;
     let mut file: Value = serde_json::from_str(&raw).map_err(|e| format!("parsing {path}: {e}"))?;
     Ok(loader::take_chapters(&mut file, id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::excluded_by_ruleset;
-
-    #[test]
-    fn ruleset_2024_excludes_2014_core_books_only() {
-        for code in ["PHB", "DMG", "MM", "phb"] {
-            assert!(excluded_by_ruleset(code, true));
-        }
-        for code in ["XPHB", "XDMG", "XMM", "CoS", "PSX"] {
-            assert!(!excluded_by_ruleset(code, true));
-        }
-    }
-
-    #[test]
-    fn ruleset_2014_excludes_2024_core_books_only() {
-        for code in ["XPHB", "XDMG", "XMM"] {
-            assert!(excluded_by_ruleset(code, false));
-        }
-        for code in ["PHB", "DMG", "MM", "CoS"] {
-            assert!(!excluded_by_ruleset(code, false));
-        }
-    }
 }
