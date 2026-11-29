@@ -164,10 +164,13 @@ fn SearchHeader() -> Element {
         "bg-gray-100 text-gray-900"
     } else if !filters.read().is_default() {
         // Something is filtered out.
-        "border-amber-400 bg-amber-100 text-amber-800"
+        "bg-amber-100 text-amber-800 hover:bg-amber-200"
     } else {
-        "bg-white text-gray-600"
+        "text-gray-400 hover:text-gray-600"
     };
+    // The search field leaves room for the buttons inside it at its end.
+    let inner_buttons = usize::from(!search_input.read().is_empty()) + usize::from(view == Some(View::Results));
+    let input_padding = ["pr-4", "pr-10", "pr-[4.5rem]"][inner_buttons];
 
     // While the filter menu is open the header only frames the menu, so the
     // page stays visible (dimmed by the backdrop) on either side of it.
@@ -193,21 +196,57 @@ fn SearchHeader() -> Element {
         header { class: "fixed inset-x-0 top-0 z-40 flex items-start justify-center gap-1 px-4 py-2.5 {header_state}",
             div { class: "pointer-events-auto min-w-0 max-w-xl flex-1 rounded-2xl border p-1.5 {card_state}",
                 div { class: "flex items-center gap-2",
-                    button {
-                        class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {view_button(view == Some(View::Pins))}",
-                        title: "Pinned entities",
-                        aria_label: "Pinned entities",
-                        aria_pressed: view == Some(View::Pins),
-                        onclick: move |_| {
-                            nav.push(Route::Pins {
-                                pins: PinList(pins.list.peek().clone()),
-                            });
-                        },
-                        "📌"
+                    // The pins button, with the button unpinning everything
+                    // joined to its right in the pinned view, the two icons
+                    // drawn towards the divider between them. Hidden, like
+                    // the sources button, while the filter menu is open.
+                    div {
+                        class: "flex h-9 shrink-0 overflow-hidden rounded-full border border-gray-300 hover:border-gray-400",
+                        class: if filters_open() { "hidden" },
+                        button {
+                            class: "flex items-center text-sm leading-none {view_button(view == Some(View::Pins))}",
+                            class: if view == Some(View::Pins) { "w-10 justify-end pr-2.5" } else { "w-[2.125rem] justify-center" },
+                            title: "Pinned entities",
+                            aria_label: "Pinned entities",
+                            aria_pressed: view == Some(View::Pins),
+                            onclick: move |_| {
+                                nav.push(Route::Pins {
+                                    pins: PinList(pins.list.peek().clone()),
+                                });
+                            },
+                            "📌"
+                        }
+                        if view == Some(View::Pins) {
+                            button {
+                                class: "flex w-10 items-center justify-start border-l border-gray-300 bg-white pl-2.5 leading-none text-gray-500 hover:text-gray-800 disabled:text-gray-300",
+                                title: "Unpin everything",
+                                aria_label: "Unpin everything",
+                                disabled: pins.list.read().is_empty(),
+                                onclick: move |_| async move {
+                                    let confirmed = document::eval("return confirm('Unpin every entity?')")
+                                        .join::<bool>()
+                                        .await
+                                        .unwrap_or(false);
+                                    if confirmed {
+                                        pins.set(Vec::new());
+                                    }
+                                },
+                                svg {
+                                    class: "h-4 w-4",
+                                    view_box: "0 0 24 24",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "1.75",
+                                    stroke_linecap: "round",
+                                    stroke_linejoin: "round",
+                                    path { d: "M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" }
+                                }
+                            }
+                        }
                     }
                     div { class: "relative min-w-0 flex-1",
                         input {
-                            class: "w-full rounded-full border border-gray-300 py-2 pl-4 pr-10 text-sm outline-none focus:border-gray-400 [&::-webkit-search-cancel-button]:appearance-none",
+                            class: "w-full rounded-full border border-gray-300 py-2 pl-4 {input_padding} text-sm outline-none focus:border-gray-400 [&::-webkit-search-cancel-button]:appearance-none",
                             r#type: "search",
                             placeholder: "Search the reference database…",
                             value: "{search_input}",
@@ -245,58 +284,33 @@ fn SearchHeader() -> Element {
                                 }
                             },
                         }
-                        if !search_input.read().is_empty() {
-                            button {
-                                class: "absolute inset-y-0 right-1 my-auto h-8 w-8 rounded-full text-lg leading-none text-gray-400 hover:text-gray-600",
-                                title: "Clear search",
-                                aria_label: "Clear search",
-                                onclick: move |_| clear(),
-                                "✕"
+                        // The clear button and, in the search results, the
+                        // filter button sit inside the search field's end.
+                        div { class: "absolute inset-y-0 right-1 flex items-center gap-0.5",
+                            if !search_input.read().is_empty() {
+                                button {
+                                    class: "h-8 w-8 rounded-full text-lg leading-none text-gray-400 hover:text-gray-600",
+                                    title: "Clear search",
+                                    aria_label: "Clear search",
+                                    onclick: move |_| clear(),
+                                    "✕"
+                                }
+                            }
+                            if view == Some(View::Results) {
+                                button {
+                                    class: "h-7 w-7 rounded-full text-lg leading-none {dots_state}",
+                                    title: "Filters",
+                                    aria_label: "Filters",
+                                    aria_expanded: filters_open(),
+                                    onclick: move |_| filters_open.set(!filters_open()),
+                                    "⋮"
+                                }
                             }
                         }
                     }
-                    match view {
-                        Some(View::Results) => rsx! {
-                            button {
-                                class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-lg leading-none hover:border-gray-400 {dots_state}",
-                                title: "Filters",
-                                aria_label: "Filters",
-                                aria_expanded: filters_open(),
-                                onclick: move |_| filters_open.set(!filters_open()),
-                                "⋮"
-                            }
-                        },
-                        Some(View::Pins) => rsx! {
-                            button {
-                                class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 bg-white text-base leading-none text-gray-600 hover:border-gray-400 disabled:text-gray-300 disabled:hover:border-gray-300",
-                                title: "Unpin everything",
-                                aria_label: "Unpin everything",
-                                disabled: pins.list.read().is_empty(),
-                                onclick: move |_| async move {
-                                    let confirmed = document::eval("return confirm('Unpin every entity?')")
-                                        .join::<bool>()
-                                        .await
-                                        .unwrap_or(false);
-                                    if confirmed {
-                                        pins.set(Vec::new());
-                                    }
-                                },
-                                svg {
-                                    class: "mx-auto h-4 w-4",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "1.75",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" }
-                                }
-                            }
-                        },
-                        _ => rsx! {},
-                    }
                     button {
                         class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {sources_state}",
+                        class: if filters_open() { "hidden" },
                         title: sources_title,
                         aria_label: sources_title,
                         aria_pressed: view == Some(View::Sources),
