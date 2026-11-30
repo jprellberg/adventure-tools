@@ -57,13 +57,22 @@ pub fn RootLayout() -> Element {
                 if library.read().is_some() {
                     Outlet::<Route> {}
                 } else {
-                    div { class: "mt-32 flex flex-col items-center gap-3 text-center text-sm text-gray-500",
-                        div { class: "h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-600" }
-                        "{progress}"
-                    }
+                    LoadingNotice { text: progress() }
                 }
             }
             HoverPopupOverlay {}
+        }
+    }
+}
+
+/// A centered spinner with what is being loaded, in place of a page's
+/// content.
+#[component]
+pub fn LoadingNotice(text: String) -> Element {
+    rsx! {
+        div { class: "mt-32 flex flex-col items-center gap-3 text-center text-sm text-gray-500",
+            div { class: "h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-600" }
+            "{text}"
         }
     }
 }

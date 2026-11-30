@@ -6,12 +6,15 @@
 use dioxus::prelude::*;
 
 use crate::data::{is_base_source, EntityRef, Library};
+use crate::layout::LoadingNotice;
+use crate::pages::sources::{ActionNotice, ErrorNotice};
 use crate::pins::Pins;
 use crate::render::RenderCtx;
 use crate::routes::{EntityKind, Route};
+use crate::sources::SourceSelection;
 use crate::state::LibrarySignal;
 use crate::viewport::Viewport;
-use crate::{EntityTarget, HoverSignal};
+use crate::{EntityTarget, HomebrewLoad, HoverSignal, Reload, ReloadRequest};
 
 /// The colors of a source's tag: the core rulebooks, the homebrew sources
 /// and every other source each have their own.
@@ -189,6 +192,54 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
     }
 }
 
+/// What a card says when the library has no `name` of `source`. For a
+/// homebrew source that is switched off, it offers to switch it on (whether
+/// the source has such an entity is only known once it is loaded), and
+/// shows the progress while it loads.
+#[component]
+fn NotFound(source: String, name: String) -> Element {
+    let library = use_context::<LibrarySignal>();
+    let mut sources = use_context::<Signal<SourceSelection>>();
+    let reload = use_context::<ReloadRequest>();
+    let HomebrewLoad { busy, progress } = use_context::<HomebrewLoad>();
+    let not_found = rsx! {
+        ErrorNotice { "{name} ({source}) not found." }
+    };
+    let Some(brew) = library.read().as_ref().and_then(|lib| {
+        lib.homebrew
+            .iter()
+            .find(|s| s.code.eq_ignore_ascii_case(&source))
+            .cloned()
+    }) else {
+        return not_found;
+    };
+    if !sources.read().homebrew_enabled(&brew.code) {
+        return rsx! {
+            ActionNotice {
+                button: "Switch it on",
+                onclick: move |_| {
+                    sources.write().toggle_homebrew(&brew.code);
+                    reload.send(Reload::Homebrew);
+                },
+                "{name} is from the homebrew source "
+                i { "{brew.title}" }
+                ", which is switched off."
+            }
+        };
+    }
+    let text = progress();
+    match (text.is_empty(), busy()) {
+        (true, _) => not_found,
+        (false, true) => rsx! {
+            LoadingNotice { text }
+        },
+        // Why loading the homebrew failed.
+        (false, false) => rsx! {
+            ErrorNotice { "{text}" }
+        },
+    }
+}
+
 #[component]
 pub fn EntityCard(
     kind: EntityKind,
@@ -219,7 +270,7 @@ pub fn EntityCard(
 
     let Some(entity) = lib.find_ci(kind, Some(&source), &name) else {
         return rsx! {
-            div { class: size_class, p { class: "text-gray-400", "{name} ({source}) not found." } }
+            div { class: size_class, NotFound { source, name } }
         };
     };
     let canonical_source = entity.source().to_string();

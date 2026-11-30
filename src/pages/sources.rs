@@ -8,6 +8,52 @@ use crate::sources::SourceSelection;
 use crate::state::LibrarySignal;
 use crate::{HomebrewLoad, Reload, ReloadRequest, UpdateAvailable};
 
+/// A blue notice with a button that acts on it.
+#[component]
+pub fn ActionNotice(button: String, onclick: EventHandler<MouseEvent>, children: Element) -> Element {
+    rsx! {
+        div { class: "mb-2 flex items-center gap-2 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs text-blue-800",
+            span { class: "flex-1", {children} }
+            button {
+                class: "rounded-full border border-blue-300 bg-white px-3 py-1 font-medium hover:bg-blue-100",
+                onclick: move |e| onclick.call(e),
+                "{button}"
+            }
+        }
+    }
+}
+
+/// A red notice saying what failed, laid out like [`ActionNotice`].
+#[component]
+pub fn ErrorNotice(children: Element) -> Element {
+    rsx! {
+        p { class: "mb-2 rounded-lg border border-red-300 bg-red-50 px-2.5 py-2.5 text-xs text-red-800",
+            {children}
+        }
+    }
+}
+
+/// The progress of loading the homebrew sources switched on or off (or why
+/// it failed), while there is any.
+#[component]
+fn HomebrewProgress() -> Element {
+    let HomebrewLoad { busy, progress } = use_context::<HomebrewLoad>();
+    if progress.read().is_empty() {
+        return rsx! {};
+    }
+    if !busy() {
+        return rsx! {
+            ErrorNotice { "{progress}" }
+        };
+    }
+    rsx! {
+        p { class: "mb-2 flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-2.5 text-xs text-gray-600",
+            span { class: "h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-gray-200 border-t-gray-600" }
+            "{progress}"
+        }
+    }
+}
+
 /// Every source as a checkbox list: the official sources in the library
 /// (with "all", "none" and the ruleset toggle) followed by every homebrew
 /// source, which is downloaded and loaded in the background when switched
@@ -18,7 +64,6 @@ pub fn SourcesPage() -> Element {
     let library = use_context::<LibrarySignal>();
     let mut sources = use_context::<Signal<SourceSelection>>();
     let reload = use_context::<ReloadRequest>();
-    let homebrew_load = use_context::<HomebrewLoad>();
     let update_available = use_context::<Signal<UpdateAvailable>>()().0;
     let Some(lib) = library.read().clone() else {
         return rsx! {};
@@ -52,26 +97,16 @@ pub fn SourcesPage() -> Element {
         // that the list fills what the notices above it leave.
         div { class: "mx-auto flex h-[calc(100dvh-6rem)] w-full max-w-xl flex-col",
             if update_available {
-                div { class: "mb-2 flex items-center gap-2 rounded-lg border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs text-blue-800",
-                    span { class: "flex-1", "A data update is available." }
-                    button {
-                        class: "rounded-full border border-blue-300 bg-white px-3 py-1 font-medium hover:bg-blue-100",
-                        onclick: move |_| reload.send(Reload::Update),
-                        "Update"
-                    }
+                ActionNotice {
+                    button: "Update",
+                    onclick: move |_| reload.send(Reload::Update),
+                    "A data update is available."
                 }
             }
             p { class: "mb-2 px-1 text-xs text-gray-500",
                 "Entities of the sources switched off are hidden everywhere. Homebrew sources are downloaded when switched on."
             }
-            if !homebrew_load.progress.read().is_empty() {
-                p { class: "mb-2 flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-600",
-                    if (homebrew_load.busy)() {
-                        span { class: "h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-gray-200 border-t-gray-600" }
-                    }
-                    "{homebrew_load.progress}"
-                }
-            }
+            HomebrewProgress {}
             MultiSelect {
                 options,
                 fill: true,
