@@ -136,6 +136,18 @@ fn SearchHeader() -> Element {
             filters_open.set(false);
         }
     }));
+    // The page behind the open filter menu doesn't scroll; its scrollbar's
+    // space stays reserved so that the page doesn't shift sideways.
+    use_effect(move || {
+        let script = if filters_open() {
+            "const h = document.documentElement; \
+             if (h.scrollHeight > h.clientHeight) h.style.scrollbarGutter = 'stable'; \
+             h.style.overflow = 'hidden';"
+        } else {
+            "const h = document.documentElement; h.style.overflow = ''; h.style.scrollbarGutter = '';"
+        };
+        document::eval(script);
+    });
     // The page the search results were opened from (by the search bar or a
     // filter link), which ESC returns to: the last page shown that isn't
     // the search results.
@@ -500,7 +512,7 @@ fn FilterPanel() -> Element {
     };
 
     rsx! {
-        div { class: "mt-1.5 min-h-0 flex-1 space-y-3 overflow-y-auto border-t border-gray-200 px-1 pb-1 pt-2.5",
+        div { class: "mt-1.5 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain border-t border-gray-200 px-1 pb-1 pt-2.5",
             if let Some(warning) = filter_warning(&current) {
                 p { class: "rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800",
                     "⚠ {warning}"
@@ -511,6 +523,7 @@ fn FilterPanel() -> Element {
                     FilterRow { label: "Kinds",
                         MultiSelect {
                             options: kinds,
+                            columns: "grid grid-cols-2 max-h-40 overflow-y-auto",
                             on_toggle: move |i: usize| {
                                 if let Some(kind) = EntityKind::all().nth(i) {
                                     filters.write().toggle_kind(kind);
@@ -537,14 +550,14 @@ fn FilterPanel() -> Element {
                     }
                 }
                 div { class: "space-y-3",
-                    FilterGroup { label: EntityKind::Bestiary.label(),
-                        {range_slider(Scale::Cr)}
-                        {facet_select(Facet::Habitat)}
-                    }
-                    FilterGroup { label: EntityKind::Items.label(), {facet_select(Facet::Rarity)} }
                     FilterGroup { label: EntityKind::Spells.label(),
                         {range_slider(Scale::SpellLevel)}
                         {facet_select(Facet::SpellClass)}
+                    }
+                    FilterGroup { label: EntityKind::Items.label(), {facet_select(Facet::Rarity)} }
+                    FilterGroup { label: EntityKind::Bestiary.label(),
+                        {range_slider(Scale::Cr)}
+                        {facet_select(Facet::Habitat)}
                     }
                 }
             }
@@ -646,8 +659,9 @@ const ROW_OVERSCAN: usize = 15;
 /// A scrolling list of checkboxes, filtered by what is typed into its
 /// search field, which typing anywhere in the list goes to; Enter toggles
 /// the first match. `on_toggle` gets the index of the option clicked;
-/// `columns` is a Tailwind `columns-*` class to lay the options out in
-/// several columns; a list that scrolls is `max-h-40` high, or with `fill`
+/// `columns` are Tailwind classes to lay the options out in several
+/// columns, all of them rendered (`columns-*` to show them in full, or a
+/// scrolling grid); a list that scrolls is `max-h-40` high, or with `fill`
 /// takes the height left in its flex column; `children` are
 /// [`ListAction`]s beside the search field. With `page_search`, the search
 /// field is the page's own: it has the focus, typing anywhere on the page
@@ -663,8 +677,7 @@ pub fn MultiSelect(
 ) -> Element {
     let page_search = page_search.unwrap_or(false);
     let fill = fill.unwrap_or(false);
-    // Options laid out in columns are few enough to show in full; a
-    // height limit would overflow the columns sideways.
+    // Options laid out in columns are few enough to render in full.
     let layout = match (columns, fill) {
         (Some(c), _) => format!("{c} gap-0"),
         (None, true) => "min-h-0 flex-1 overflow-y-auto".to_string(),
