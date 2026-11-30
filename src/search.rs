@@ -10,6 +10,8 @@
 //! down, so that a filtered list such as a class's spells is complete).
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 
 use serde_json::Value;
 
@@ -64,6 +66,15 @@ impl Facet {
             Facet::SpellClass => "Class",
         }
     }
+
+    /// The facet's name in a search address.
+    fn key(self) -> &'static str {
+        match self {
+            Facet::Habitat => "habitat",
+            Facet::Rarity => "rarity",
+            Facet::SpellClass => "class",
+        }
+    }
 }
 
 /// An ordered property of one kind's entities that the filter menu narrows
@@ -88,6 +99,14 @@ impl Scale {
         match self {
             Scale::Cr => "CR",
             Scale::SpellLevel => "Level",
+        }
+    }
+
+    /// The scale's name in a search address.
+    fn key(self) -> &'static str {
+        match self {
+            Scale::Cr => "cr",
+            Scale::SpellLevel => "level",
         }
     }
 }
@@ -183,7 +202,14 @@ const DEFAULT_HIDDEN_KINDS: [EntityKind; 4] = [
 /// per scale and, per facet, the selected values. By default the
 /// [`DEFAULT_HIDDEN_KINDS`] are off, every other kind is on, and neither a
 /// range bound nor a facet value is set.
-#[derive(Clone, PartialEq)]
+///
+/// Written as the parameters that differ from the default, as in
+/// `kinds=spells&level=1-2&class=Wizard,Sorcerer`: the kinds switched on
+/// (`kinds=`) or, when fewer are off, those switched off (`hide=`), each
+/// range as `min-max` with an open end left empty, and each facet's selected
+/// values; values are separated by commas, and `%`, `,`, `&` and `=` in them
+/// are percent-escaped.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Filters {
     hidden_kinds: HashSet<EntityKind>,
     /// The lowest and highest value shown on each scale; `None` leaves that
@@ -413,6 +439,87 @@ impl Filters {
             parts.push(values.iter().map(|v| &**v).collect::<Vec<_>>().join(", "));
         }
         parts
+    }
+}
+
+/// Escapes the characters [`Filters`] separates its parameters and values by.
+fn escape_value(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace(',', "%2C")
+        .replace('&', "%26")
+        .replace('=', "%3D")
+}
+
+fn unescape_value(value: &str) -> String {
+    value
+        .replace("%2C", ",")
+        .replace("%26", "&")
+        .replace("%3D", "=")
+        .replace("%25", "%")
+}
+
+impl fmt::Display for Filters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut params: Vec<(&str, String)> = Vec::new();
+        if !self.kinds_default() {
+            let (hidden, shown): (Vec<EntityKind>, Vec<EntityKind>) =
+                EntityKind::all().partition(|k| self.hidden_kinds.contains(k));
+            let (key, kinds) = if shown.len() <= hidden.len() {
+                ("kinds", shown)
+            } else {
+                ("hide", hidden)
+            };
+            params.push((key, kinds.iter().map(EntityKind::slug).collect::<Vec<_>>().join(",")));
+        }
+        for (scale, [min, max]) in &self.ranges {
+            let bound = |value: &Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
+            params.push((scale.key(), format!("{}-{}", bound(min), bound(max))));
+        }
+        for (facet, values) in &self.facets {
+            let values: Vec<String> = values.iter().map(|v| escape_value(v)).collect();
+            params.push((facet.key(), values.join(",")));
+        }
+        let params: Vec<String> = params
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        f.write_str(&params.join("&"))
+    }
+}
+
+/// Parameters and values that aren't understood are left out.
+impl FromStr for Filters {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut filters = Filters::default();
+        for (key, value) in s.split('&').filter_map(|param| param.split_once('=')) {
+            let values = value.split(',').filter(|v| !v.is_empty());
+            let kinds = values.clone().filter_map(|slug| slug.parse::<EntityKind>().ok());
+            if key == "kinds" {
+                filters.set_all_kinds(false);
+                kinds.for_each(|kind| filters.toggle_kind(kind));
+            } else if key == "hide" {
+                filters.hidden_kinds = kinds.collect();
+            } else if let Some(scale) = [Scale::Cr, Scale::SpellLevel].into_iter().find(|s| s.key() == key) {
+                let (min, max) = value.split_once('-').unwrap_or((value, value));
+                filters.set_range_bound(scale, false, min.parse().ok());
+                filters.set_range_bound(scale, true, max.parse().ok());
+            } else if let Some(facet) = [Facet::Habitat, Facet::Rarity, Facet::SpellClass]
+                .into_iter()
+                .find(|f| f.key() == key)
+            {
+                for value in values {
+                    filters
+                        .facets
+                        .entry(facet)
+                        .or_default()
+                        .insert(unescape_value(value).into());
+                }
+            }
+        }
+        Ok(filters)
     }
 }
 
@@ -753,6 +860,35 @@ mod tests {
         let forest_only = [(Facet::Habitat, "Forest".into())];
         assert!(filters.facets_admit(&forest_wizard));
         assert!(!filters.facets_admit(&forest_only));
+    }
+
+    #[test]
+    fn filters_round_trip_through_their_parameters() {
+        assert_eq!(Filters::default().to_string(), "");
+        let mut filters = Filters::default();
+        filters.set_all_kinds(false);
+        filters.toggle_kind(EntityKind::Spells);
+        filters.set_range_bound(Scale::SpellLevel, false, Some(1.0));
+        filters.set_range_bound(Scale::Cr, true, Some(0.125));
+        filters.toggle_facet(Facet::SpellClass, "Wizard");
+        filters.toggle_facet(Facet::SpellClass, "A, B & C=100%");
+        filters.toggle_facet(Facet::Rarity, "Very Rare");
+        assert_eq!(
+            filters.to_string(),
+            "kinds=spells&cr=-0.125&level=1-&rarity=Very Rare&class=A%2C B %26 C%3D100%25,Wizard"
+        );
+        assert_eq!(filters.to_string().parse::<Filters>().unwrap(), filters);
+        let mut filters = Filters::default();
+        filters.toggle_kind(EntityKind::Bestiary);
+        assert_eq!(filters.to_string(), "hide=bestiary,recipes,decks,cards,crochet");
+        assert_eq!(filters.to_string().parse::<Filters>().unwrap(), filters);
+        assert_eq!("level=2&nonsense=1&kinds=nokind".parse::<Filters>().unwrap(), {
+            let mut f = Filters::default();
+            f.set_all_kinds(false);
+            f.set_range_bound(Scale::SpellLevel, false, Some(2.0));
+            f.set_range_bound(Scale::SpellLevel, true, Some(2.0));
+            f
+        });
     }
 
     #[test]

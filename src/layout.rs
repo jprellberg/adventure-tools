@@ -14,13 +14,33 @@ const SEARCH_DEBOUNCE_MS: u32 = 150;
 
 /// Keeps the app state and the address in step whenever the route changes:
 /// the pinned view's address spells out the current pins (rewritten in place
-/// whenever they change), and a search address puts its query into the
-/// search bar.
+/// whenever they change), a search address puts its query into the search
+/// bar and its filters into the filter menu, and the search address follows
+/// the filters set in the menu (rewritten in place).
 fn follow_route() {
     let route = use_route::<Route>();
     let nav = use_navigator();
     let pins = PinList(use_context::<Pins>().list.read().clone());
     let mut search_input = use_context::<SearchInput>().0;
+    let mut filters = use_context::<Signal<Filters>>();
+    // The filters of the search address last seen, to tell whether the
+    // address or the menu changed them.
+    let mut address_filters = use_hook(|| CopyValue::new(None::<Filters>));
+    use_effect(use_reactive!(|route| {
+        let Route::Search { query, filters: shown } = &route else {
+            return;
+        };
+        let set = filters();
+        if address_filters.peek().as_ref() != Some(&shown.0) {
+            address_filters.set(Some(shown.0.clone()));
+            if set != shown.0 {
+                filters.set(shown.0.clone());
+            }
+        } else if set != shown.0 {
+            address_filters.set(Some(set.clone()));
+            nav.replace(Route::search(&query.0, &set));
+        }
+    }));
     use_effect(use_reactive!(|route, pins| {
         if route.view() == Some(View::Pins) {
             let address = Route::Pins { pins };
@@ -30,7 +50,7 @@ fn follow_route() {
         }
     }));
     use_effect(use_reactive!(|route| {
-        if let Route::Search { query } = &route {
+        if let Route::Search { query, .. } = &route {
             if *search_input.peek() != query.0 {
                 search_input.set(query.0.clone());
             }
@@ -92,7 +112,7 @@ fn PageTitle() -> Element {
             0 => "Pins".to_string(),
             n => format!("Pins ({n})"),
         },
-        Route::Search { query } => {
+        Route::Search { query, .. } => {
             let mut parts: Vec<String> = Vec::new();
             if !query.0.trim().is_empty() {
                 parts.push(format!("“{}”", query.0.trim()));
@@ -167,9 +187,10 @@ fn SearchHeader() -> Element {
             came_from.set(route);
         }
     }));
+    let mut filters = use_context::<Signal<Filters>>();
     let open_search = move || {
         if router.current::<Route>().view() != Some(View::Results) {
-            nav.push(Route::search(&search_input.peek()));
+            nav.push(Route::search(&search_input.peek(), &filters.peek()));
         }
     };
     let view_button = |pressed: bool| {
@@ -247,7 +268,6 @@ fn SearchHeader() -> Element {
         }
     };
 
-    let mut filters = use_context::<Signal<Filters>>();
     // While something is filtered out, the filter button is tinted amber,
     // open or not, and joined by a button resetting every filter.
     let filtered = !filters.read().is_default();
@@ -370,7 +390,7 @@ fn SearchHeader() -> Element {
                                     let showing_results = router.current::<Route>().view()
                                         == Some(View::Results);
                                     if debounce_generation() == generation && showing_results {
-                                        nav.replace(Route::search(&value));
+                                        nav.replace(Route::search(&value, &filters.peek()));
                                     }
                                 });
                             },

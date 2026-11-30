@@ -10,6 +10,7 @@ use crate::pages::entity_detail::EntityDetailPage;
 use crate::pages::home::{PinnedPage, ResultsPage};
 use crate::pages::sources::SourcesPage;
 use crate::pins::PinList;
+use crate::search::Filters;
 use crate::EntityTarget;
 
 /// The kinds of reference entities the app knows about.
@@ -345,6 +346,27 @@ impl FromRouteSegments for SearchText {
     }
 }
 
+/// The filters of the search results, as the fragment of the search route
+/// (empty, and left out, while they are the default). The router decodes the
+/// fragment before parsing it, so the escapes [`Filters`] writes are escaped
+/// once more.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchFilters(pub Filters);
+
+impl fmt::Display for SearchFilters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.to_string().replace('%', "%25"))
+    }
+}
+
+impl FromStr for SearchFilters {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(SearchFilters)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Routable)]
 pub enum Route {
     #[layout(RootLayout)]
@@ -352,8 +374,8 @@ pub enum Route {
     Home {},
     #[route("/pins/:..pins")]
     Pins { pins: PinList },
-    #[route("/search/:..query")]
-    Search { query: SearchText },
+    #[route("/search/:..query#:filters")]
+    Search { query: SearchText, filters: SearchFilters },
     #[route("/entities/:..detail")]
     EntityDetail { detail: DetailSegments },
     #[route("/books/:source/:..section")]
@@ -383,9 +405,10 @@ impl Route {
         }
     }
 
-    pub fn search(query: &str) -> Route {
+    pub fn search(query: &str, filters: &Filters) -> Route {
         Route::Search {
             query: SearchText(query.to_string()),
+            filters: SearchFilters(filters.clone()),
         }
     }
 
@@ -417,8 +440,11 @@ fn Pins(pins: PinList) -> Element {
     }
 }
 
+/// The address carries the filters; the page shows those the filter menu
+/// sets, which follow it.
 #[component]
-fn Search(query: SearchText) -> Element {
+fn Search(query: SearchText, filters: SearchFilters) -> Element {
+    let _ = filters;
     rsx! {
         ResultsPage { query: query.0 }
     }
@@ -456,6 +482,7 @@ fn NotFound(segments: Vec<String>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::Facet;
 
     fn target(kind: EntityKind, source: &str, name: &str) -> EntityTarget {
         EntityTarget {
@@ -477,17 +504,30 @@ mod tests {
         for text in ["Legendary Resistance (4/Day)", "a/b c?d#e%f", "100%2F", "Cloak"] {
             let route = Route::detail_of(Some(target(EntityKind::Items, "XDMG", text)));
             assert_eq!(route.to_string().parse::<Route>().unwrap(), route, "{text}");
-            let route = Route::search(text);
+            let route = Route::search(text, &Filters::default());
             assert_eq!(route.to_string().parse::<Route>().unwrap(), route, "{text}");
         }
+    }
+
+    #[test]
+    fn filters_survive_the_search_url() {
+        let mut filters = Filters::default();
+        filters.toggle_facet(Facet::SpellClass, "Wizard");
+        filters.toggle_facet(Facet::SpellClass, "100%, & more=");
+        filters.toggle_facet(Facet::Rarity, "Very Rare");
+        let route = Route::search("a/b #c", &filters);
+        assert_eq!(route.to_string().parse::<Route>().unwrap(), route, "{route}");
+        let mut filters = Filters::default();
+        filters.toggle_facet(Facet::SpellClass, "Wizard");
+        assert_eq!(Route::search("fire", &filters).to_string(), "/search/fire#class=Wizard");
     }
 
     #[test]
     fn views_round_trip_through_the_url() {
         let ghoul = target(EntityKind::Bestiary, "XMM", "Ghoul");
         for route in [
-            Route::search(""),
-            Route::search("blight bes"),
+            Route::search("", &Filters::default()),
+            Route::search("blight bes", &Filters::default()),
             Route::Pins {
                 pins: PinList::default(),
             },
@@ -497,7 +537,7 @@ mod tests {
         ] {
             assert_eq!(route.to_string().parse::<Route>().unwrap(), route, "{route}");
         }
-        assert_eq!(Route::search("").to_string(), "/search");
+        assert_eq!(Route::search("", &Filters::default()).to_string(), "/search");
         assert_eq!(
             Route::Pins {
                 pins: PinList::default()

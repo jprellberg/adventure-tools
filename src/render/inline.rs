@@ -379,24 +379,19 @@ fn filter_page(page: &str) -> Option<EntityKind> {
 
 /// A 5etools filter link (`{@filter wizard spell list|spells|class=wizard}`):
 /// opens the search results with the filters it stands for (see
-/// `Filters::for_link`) in place of the current ones.
+/// `Filters::for_link`) in place of the current ones; the address carries
+/// them into the search bar and the filter menu.
 #[component]
 fn FilterLink(label: String, kind: EntityKind, params: Vec<String>) -> Element {
     let library = use_context::<crate::state::LibrarySignal>();
-    let mut filters = use_context::<Signal<crate::search::Filters>>();
-    let mut search_input = use_context::<crate::SearchInput>().0;
     let Some(lib) = library.read().clone() else {
         return rsx! { "{label}" };
     };
-    let (link_filters, query) = crate::search::Filters::for_link(kind, &params, &lib.search_index);
+    let (filters, query) = crate::search::Filters::for_link(kind, &params, &lib.search_index);
     rsx! {
         Link {
             class: "cursor-pointer text-blue-700 underline decoration-dotted underline-offset-2 hover:decoration-solid",
-            to: crate::routes::Route::search(&query),
-            onclick: move |_| {
-                filters.set(link_filters.clone());
-                search_input.set(query.clone());
-            },
+            to: crate::routes::Route::search(&query, &filters),
             "{label}"
         }
     }
