@@ -144,7 +144,12 @@ fn App() -> Element {
                 }
                 Reload::Homebrew => {
                     homebrew_load.busy.set(true);
-                    match data::load_library(homebrew(), homebrew_load.progress, None, |_| {}).await {
+                    let current = library.peek().clone();
+                    let loaded = match current {
+                        Some(current) => data::reload_homebrew(&current, homebrew(), homebrew_load.progress).await,
+                        None => data::load_library(homebrew(), homebrew_load.progress, None, |_| {}).await,
+                    };
+                    match loaded {
                         Ok(lib) => {
                             library.set(Some(Rc::new(lib)));
                             homebrew_load.progress.set(String::new());

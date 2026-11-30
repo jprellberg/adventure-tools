@@ -10,7 +10,7 @@ use rexie::{ObjectStore, Rexie, TransactionMode};
 use wasm_bindgen::JsValue;
 
 const DB_NAME: &str = "adventure-tools";
-const DB_VERSION: u32 = 3;
+const DB_VERSION: u32 = 4;
 
 /// Raw fetched `data/` files from the 5etools-src sync (see
 /// `super::github`/`super::sync`), keyed by their path relative to `data/`.
@@ -21,6 +21,8 @@ pub const STORE_FILES: &str = "files";
 pub const STORE_META: &str = "meta";
 /// The serialized parsed library (see `super::snapshot`), one part per key.
 pub const STORE_SNAPSHOT: &str = "snapshot";
+/// The serialized library of the enabled homebrew sources, likewise.
+pub const STORE_HOMEBREW_SNAPSHOT: &str = "homebrew_snapshot";
 
 /// Opens (creating/upgrading as needed) the app's single IndexedDB database.
 /// Called fresh per operation rather than cached: `indexedDB.open` is cheap
@@ -34,6 +36,7 @@ async fn open() -> Result<Rexie, String> {
         .add_object_store(ObjectStore::new(STORE_FILES))
         .add_object_store(ObjectStore::new(STORE_META))
         .add_object_store(ObjectStore::new(STORE_SNAPSHOT))
+        .add_object_store(ObjectStore::new(STORE_HOMEBREW_SNAPSHOT))
         .build()
         .await
         .map_err(|e| format!("opening IndexedDB: {e}"))

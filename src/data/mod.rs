@@ -7,7 +7,7 @@ mod props;
 pub mod snapshot;
 mod sync;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::model::{
@@ -200,6 +200,55 @@ impl Library {
             }
         }
         library
+    }
+
+    /// Adds the entities of `other` (a homebrew library) to this one's (not
+    /// yet indexed).
+    pub fn append(&mut self, other: Library) {
+        self.monsters.extend(other.monsters);
+        self.spells.extend(other.spells);
+        self.items.extend(other.items);
+        self.item_types.extend(other.item_types);
+        self.classes.extend(other.classes);
+        self.class_features.extend(other.class_features);
+        self.subclass_features.extend(other.subclass_features);
+        self.races.extend(other.races);
+        self.backgrounds.extend(other.backgrounds);
+        self.feats.extend(other.feats);
+        self.conditions.extend(other.conditions);
+        self.objects.extend(other.objects);
+        self.actions.extend(other.actions);
+        self.hazards.extend(other.hazards);
+        for (kind, others) in other.other {
+            self.other.entry(kind).or_default().extend(others);
+        }
+        self.spell_lookup.extend(other.spell_lookup);
+        self.books.extend(other.books);
+        self.book_files.extend(other.book_files);
+    }
+
+    /// Keeps only the entities of the sources `keep` accepts (by code).
+    pub fn retain_sources(&mut self, keep: impl Fn(&str) -> bool) {
+        self.monsters.retain(|e| keep(&e.source));
+        self.spells.retain(|e| keep(&e.source));
+        self.items.retain(|e| keep(&e.source));
+        self.item_types.retain(|e| keep(&e.source));
+        self.classes.retain(|e| keep(&e.source));
+        self.class_features.retain(|e| keep(&e.source));
+        self.subclass_features.retain(|e| keep(&e.source));
+        self.races.retain(|e| keep(&e.source));
+        self.backgrounds.retain(|e| keep(&e.source));
+        self.feats.retain(|e| keep(&e.source));
+        self.conditions.retain(|e| keep(&e.source));
+        self.objects.retain(|e| keep(&e.source));
+        self.actions.retain(|e| keep(&e.source));
+        self.hazards.retain(|e| keep(&e.source));
+        for others in self.other.values_mut() {
+            others.retain(|e| keep(&e.source));
+        }
+        self.spell_lookup.retain(|source, _| keep(source));
+        self.books.retain(|b| keep(&b.source));
+        self.book_files.retain(|source, _| keep(source));
     }
 
     /// Builds the search and pin indexes; every constructor of a usable
@@ -417,8 +466,9 @@ pub async fn resync_and_reload(enabled: BTreeSet<String>, mut progress: Signal<S
 }
 
 /// Brings the homebrew files in line with `enabled`, then loads the
-/// library's snapshot (see [`load_library`] for `first` and `publish`), or
-/// prepares it when there is none for this data, homebrew and build.
+/// libraries of the `data/` files and of the homebrew from their snapshots
+/// (see [`load_library`] for `first` and `publish`), preparing each when
+/// there is none for this data, homebrew and build, and joins them.
 async fn finish_loading(
     sha: &str,
     index: Vec<homebrew::HomebrewSource>,
@@ -428,30 +478,85 @@ async fn finish_loading(
     mut publish: impl FnMut(Library),
 ) -> Result<Library, String> {
     homebrew::sync_files(&index, &enabled, progress).await?;
+    let brew = homebrew_library(sha, enabled, progress).await?;
+    progress.set("Loading library...".to_string());
+    let joined = |mut library: Library, brew: Library| {
+        library.append(brew);
+        library.homebrew = index.clone();
+        library.indexed()
+    };
+    let early = |library: Library| publish(joined(library, brew.clone()));
+    let library = match snapshot::load(&snapshot::OFFICIAL, sha, first, early).await? {
+        Some(library) => library,
+        None => {
+            let library = loader::parse_library(progress).await?;
+            progress.set("Caching the prepared library...".to_string());
+            // The snapshot only speeds up later starts, so failing to save it
+            // (e.g. storage quota) must not fail this one.
+            let _ = snapshot::save(&snapshot::OFFICIAL, &library, sha).await;
+            library
+        }
+    };
+    Ok(joined(library, brew))
+}
+
+/// The library of the `enabled` homebrew sources (lowercased codes), from
+/// its snapshot, or parsed (and saved) when there is none for this data,
+/// homebrew and build. Its files must be cached (see
+/// [`homebrew::sync_files`]).
+async fn homebrew_library(
+    sha: &str,
+    enabled: BTreeSet<String>,
+    mut progress: Signal<String>,
+) -> Result<Library, String> {
+    if enabled.is_empty() {
+        return Ok(Library::default());
+    }
     let mut hasher = DefaultHasher::new();
     enabled.hash(&mut hasher);
     let mut files: Vec<(String, u64)> = homebrew::stored_files().await?.into_iter().collect();
     files.sort();
     files.hash(&mut hasher);
     let key = format!("{sha}:{:x}", hasher.finish());
-    progress.set("Loading library...".to_string());
-    let early = |mut library: Library| {
-        library.homebrew = index.clone();
-        publish(library);
-    };
-    let mut library = match snapshot::load(&key, first, early).await? {
-        Some(library) => library,
-        None => {
-            let library = loader::parse_library(enabled, progress).await?;
-            progress.set("Caching the prepared library...".to_string());
-            // The snapshot only speeds up later starts, so failing to save it
-            // (e.g. storage quota) must not fail this one.
-            let _ = snapshot::save(&library, &key).await;
-            library
-        }
-    };
-    library.homebrew = index;
+    if let Some(library) = snapshot::load(&snapshot::HOMEBREW, &key, None, |_| {}).await? {
+        return Ok(library);
+    }
+    let library = loader::parse_homebrew(enabled, progress).await?;
+    progress.set("Caching the prepared homebrew...".to_string());
+    let _ = snapshot::save(&snapshot::HOMEBREW, &library, &key).await;
     Ok(library)
+}
+
+/// `current` with the `enabled` homebrew sources (lowercased codes) in
+/// place of those it has: downloads the files that are missing and loads
+/// the homebrew's library (see [`homebrew_library`]), leaving the library
+/// of the `data/` files as it is.
+pub async fn reload_homebrew(
+    current: &Library,
+    enabled: BTreeSet<String>,
+    mut progress: Signal<String>,
+) -> Result<Library, String> {
+    let sha = sync::stored_sha().await?.ok_or("no data is cached")?;
+    homebrew::sync_files(&current.homebrew, &enabled, progress).await?;
+    let brew = homebrew_library(&sha, enabled, progress).await?;
+    progress.set("Loading library...".to_string());
+    pause().await;
+    let codes: HashSet<String> = current.homebrew.iter().map(|s| s.code.to_lowercase()).collect();
+    let mut library = current.clone();
+    library.retain_sources(|code| !codes.contains(&code.to_lowercase()));
+    library.append(brew);
+    Ok(library.indexed())
+}
+
+/// Lets the page handle what happened during a long task. A message to
+/// itself rather than a timeout, which a browser delays to a second in a
+/// tab in the background (a link opened in a new tab, say).
+pub(crate) async fn pause() {
+    let message =
+        "new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
+    if let Ok(promise) = js_sys::eval(message) {
+        let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await;
+    }
 }
 
 /// The chapters of the book or adventure `id`, read from the cached file at

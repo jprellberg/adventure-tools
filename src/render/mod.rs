@@ -696,6 +696,7 @@ fn render_other(v: &Value, ctx: RenderCtx) -> Element {
         "statblock" => render_statblock_ref(o, ctx),
         "statblockInline" => render_statblock_inline(o, ctx),
         "refClassFeature" | "refSubclassFeature" | "refOptionalfeature" | "refFeat" => render_reference(kind, o, ctx),
+        crate::data::books::RULE_REF => render_rule_reference(o, ctx),
         "wrapper" => {
             let wrapped = o.get("wrapped").cloned().map(Entry::from_value);
             rsx! {
@@ -823,6 +824,38 @@ fn render_reference(kind: &str, o: &Map<String, Value>, ctx: RenderCtx) -> Eleme
         },
     };
     render_lead_in_block(Some(&capitalize(&title)), &entries, ctx.with_depth(2))
+}
+
+/// A book rule nested in the rule being rendered, as the block it is in the
+/// book's text. It is found by its source and breadcrumb, under its name or
+/// the name that tells it apart from a namesake (`Name (path)`).
+fn render_rule_reference(o: &Map<String, Value>, ctx: RenderCtx) -> Element {
+    let (name, source, path) = (
+        str_at(o, "name").unwrap_or(""),
+        str_at(o, "source").unwrap_or(""),
+        str_at(o, "path").unwrap_or(""),
+    );
+    let title = crate::tags::strip_tags(name);
+    let renamed = format!("{title} ({path})");
+    let rule = ctx.library.entities_of(EntityKind::Rules).find_map(|rule| match rule {
+        crate::data::EntityRef::Other(_, r)
+            if r.source == source
+                && r.extra.get("path").and_then(Value::as_str) == Some(path)
+                && (r.name == title || r.name == renamed) =>
+        {
+            Some(r)
+        }
+        _ => None,
+    });
+    let Some(rule) = rule else { return rsx! {} };
+    let block = EntriesBlock {
+        kind: str_at(o, "kind").unwrap_or("entries").to_string(),
+        name: Some(name.to_string()),
+        entries: rule.entries.clone(),
+        entry: None,
+        extra: Map::new(),
+    };
+    render_block(&block, ctx)
 }
 
 /// An entity's compact preview, shown in its hover popup and as its full

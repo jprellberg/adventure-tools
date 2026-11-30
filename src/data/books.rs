@@ -83,6 +83,52 @@ fn collect_sections<'a>(block: &'a Value, found: &mut Vec<&'a Value>) {
     }
 }
 
+/// What a rule nested in another rule is replaced by in the outer one's
+/// text, so that its text is stored once; rendered as the rule it names.
+pub const RULE_REF: &str = "refBookRule";
+
+/// The name of the rule `block` is at `depth`: a named block at one of the
+/// [`RULE_DEPTHS`] with prose of its own (a block that only groups
+/// sub-blocks, or statblocks, is covered by its children).
+fn rule_name(block: &Map<String, Value>, depth: usize) -> Option<&str> {
+    let kind = block.get("type").and_then(Value::as_str)?;
+    let has_prose = block
+        .get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|e| e.iter().any(Value::is_string));
+    (is_block(kind) && RULE_DEPTHS.contains(&depth) && has_prose)
+        .then(|| block.get("name").and_then(Value::as_str))
+        .flatten()
+}
+
+/// A copy of `value` (the text of a rule, at `depth`) in which every rule
+/// it holds is a [`RULE_REF`] naming that rule's source and breadcrumb
+/// `path`, and the block type and name it is rendered with.
+fn without_rules(value: &Value, depth: usize, source: &str, path: &str) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(|v| without_rules(v, depth, source, path)).collect()),
+        Value::Object(map) => {
+            if let Some(name) = rule_name(map, depth) {
+                return json!({
+                    "type": RULE_REF,
+                    "kind": map.get("type"),
+                    "name": name,
+                    "source": source,
+                    "path": path,
+                });
+            }
+            let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+            let depth = if is_block(kind) { depth + 1 } else { depth };
+            Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), without_rules(value, depth, source, path)))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
 impl Walker<'_> {
     /// `path` holds the names of the enclosing named blocks; `page` the
     /// nearest page number seen on the way down; `section` the index of the
@@ -104,8 +150,8 @@ impl Walker<'_> {
                 let named = is_block(kind)
                     .then(|| map.get("name").and_then(Value::as_str))
                     .flatten();
-                if let Some(name) = named.filter(|_| self.with_rules && RULE_DEPTHS.contains(&depth)) {
-                    self.rule(map, name, path, page, section);
+                if let Some(name) = rule_name(map, depth).filter(|_| self.with_rules) {
+                    self.rule(map, name, depth, path, page, section);
                 }
                 let pushed = named.map(strip_tags);
                 let child_depth = if is_block(kind) { depth + 1 } else { depth };
@@ -130,23 +176,20 @@ impl Walker<'_> {
             .join(" › ")
     }
 
-    /// A rule needs prose of its own; a block that only groups sub-blocks
-    /// (or statblocks) is covered by its children.
+    /// A rule at `depth`, holding its text with the rules nested in it
+    /// replaced by references to them (see [`without_rules`]).
     fn rule(
         &mut self,
         block: &Map<String, Value>,
         name: &str,
+        depth: usize,
         path: &[String],
         page: Option<i64>,
         section: Option<usize>,
     ) {
-        let has_prose = block
-            .get("entries")
-            .and_then(Value::as_array)
-            .is_some_and(|e| e.iter().any(Value::is_string));
-        if !has_prose {
-            return;
-        }
+        let mut inner = path.to_vec();
+        inner.push(strip_tags(name));
+        let entries = without_rules(&block["entries"], depth + 1, self.source, &self.breadcrumb(&inner));
         self.out.rules.push(json!({
             "name": strip_tags(name),
             "source": self.source,
@@ -155,7 +198,7 @@ impl Walker<'_> {
             "path": self.breadcrumb(path),
             "chapter": self.chapter,
             "section": section,
-            "entries": block["entries"],
+            "entries": entries,
         }));
     }
 
@@ -205,6 +248,11 @@ mod tests {
             places,
             [(&json!(0), &json!(0)), (&json!(0), &json!(0)), (&json!(0), &json!(1))]
         );
+        // A rule nested in another one is stored once, referenced from the outer one.
+        let reference = &content.rules[0]["entries"][1];
+        assert_eq!(reference["type"], RULE_REF);
+        assert_eq!(reference["name"], "Mastery");
+        assert_eq!(reference["path"], content.rules[1]["path"]);
         assert_eq!(content.tables[0]["section"], 0);
         assert_eq!(content.tables.len(), 1);
         assert_eq!(content.tables[0]["name"], "Weapon Costs");

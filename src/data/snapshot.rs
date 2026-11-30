@@ -11,23 +11,42 @@
 //! are decoded first, into a library of their own that the page can show
 //! until the rest is decoded.
 //!
-//! A snapshot is valid for one data version *and* one build of the code: the
-//! key combines the data key (the synced commit sha and the homebrew loaded)
-//! with a fingerprint of the sources (`build.rs`), so changing either
-//! discards it and the library is prepared again from the cached files.
+//! The libraries of the `data/` files and of the enabled homebrew are
+//! snapshots of their own ([`OFFICIAL`], [`HOMEBREW`]). A snapshot is valid
+//! for one data key (the synced commit sha, and for the homebrew the sources
+//! and file versions loaded) *and* one fingerprint of the code that prepares
+//! the library (`build.rs`), so changing either discards it and the library
+//! is prepared again from the cached files.
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{db, ItemType, Library, SpellLookup};
+use super::{db, pause, ItemType, Library, SpellLookup};
 use crate::model::{
     Action, Background, BookMeta, Class, ClassFeature, Condition, Feat, Hazard, Item, Monster, Object, Other, Race,
     Spell,
 };
 use crate::routes::EntityKind;
 
-const KEY_SNAPSHOT: &str = "snapshot_key";
+/// Where a snapshot is stored: the object store of its parts, and the
+/// `STORE_META` key of the key it was saved for.
+pub struct Store {
+    parts: &'static str,
+    key: &'static str,
+}
+
+/// The library of the `data/` files.
+pub const OFFICIAL: Store = Store {
+    parts: db::STORE_SNAPSHOT,
+    key: "snapshot_key",
+};
+
+/// The library of the enabled homebrew sources.
+pub const HOMEBREW: Store = Store {
+    parts: db::STORE_HOMEBREW_SNAPSHOT,
+    key: "homebrew_snapshot_key",
+};
 
 /// How many entities one part of the snapshot holds at most.
 const PART_SIZE: usize = 500;
@@ -149,30 +168,20 @@ fn snapshot_key(data_key: &str) -> String {
     format!("{}:{data_key}", env!("SOURCE_FINGERPRINT"))
 }
 
-/// Lets the page handle what happened while a part was decoded. A message
-/// to itself rather than a timeout, which a browser delays to a second in a
-/// tab in the background (a link opened in a new tab, say).
-async fn pause() {
-    let message =
-        "new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
-    if let Ok(promise) = js_sys::eval(message) {
-        let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await;
-    }
-}
-
-/// The cached library for `data_key`, if one was saved for this build,
-/// decoded a part at a time. With `first`, the parts a page showing an
-/// entity of that kind needs are decoded first and handed to `publish` as
-/// a library of their own before the rest is decoded.
+/// The library cached in `store` for `data_key`, if one was saved for this
+/// build, decoded a part at a time (not indexed). With `first`, the parts a
+/// page showing an entity of that kind needs are decoded first and handed
+/// to `publish` as a library of their own before the rest is decoded.
 pub async fn load(
+    store: &Store,
     data_key: &str,
     first: Option<EntityKind>,
     mut publish: impl FnMut(Library),
 ) -> Result<Option<Library>, String> {
-    if db::get(db::STORE_META, KEY_SNAPSHOT).await?.as_deref() != Some(&snapshot_key(data_key)) {
+    if db::get(db::STORE_META, store.key).await?.as_deref() != Some(&snapshot_key(data_key)) {
         return Ok(None);
     }
-    let stored = db::get_all_bytes(db::STORE_SNAPSHOT).await?;
+    let stored = db::get_all_bytes(store.parts).await?;
     if stored.is_empty() {
         return Ok(None);
     }
@@ -188,7 +197,7 @@ pub async fn load(
         pause().await;
     }
     if !early.is_empty() {
-        publish(Library::from_parts(parts.clone()).indexed());
+        publish(Library::from_parts(parts.clone()));
         pause().await;
     }
     for (_, bytes) in &late {
@@ -196,19 +205,21 @@ pub async fn load(
         parts.push(part);
         pause().await;
     }
-    Ok(Some(Library::from_parts(parts).indexed()))
+    Ok(Some(Library::from_parts(parts)))
 }
 
-pub async fn save(library: &Library, data_key: &str) -> Result<(), String> {
+/// Caches `library` in `store` for `data_key`, encoding a part at a time.
+pub async fn save(store: &Store, library: &Library, data_key: &str) -> Result<(), String> {
     let mut stored = Vec::new();
     for (i, part) in parts(library).iter().enumerate() {
         stored.push((format!("{}/{i:05}", part.collection()), encode(part)?));
+        pause().await;
     }
     // Invalidate first so a failure midway can't leave a key that vouches
     // for bytes that were never written.
-    db::put(db::STORE_META, KEY_SNAPSHOT, "").await?;
-    db::replace_all_bytes(db::STORE_SNAPSHOT, stored).await?;
-    db::put(db::STORE_META, KEY_SNAPSHOT, &snapshot_key(data_key)).await
+    db::put(db::STORE_META, store.key, "").await?;
+    db::replace_all_bytes(store.parts, stored).await?;
+    db::put(db::STORE_META, store.key, &snapshot_key(data_key)).await
 }
 
 #[cfg(test)]

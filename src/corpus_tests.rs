@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use crate::data::loader::{parse_library_from, DataSource};
+use crate::data::loader::{parse_library_from, Brew, DataSource};
 use crate::data::{EntityRef, Library};
 use crate::model::copy::resolve_copies;
 use crate::routes::EntityKind;
@@ -32,7 +32,9 @@ impl DataSource for DiskSource {
 fn library() -> &'static Library {
     static LIBRARY: OnceLock<Library> = OnceLock::new();
     LIBRARY.get_or_init(|| {
-        futures::executor::block_on(parse_library_from(&DiskSource, |_| {})).expect("corpus should parse")
+        futures::executor::block_on(parse_library_from(&DiskSource, |_| {}))
+            .expect("corpus should parse")
+            .indexed()
     })
 }
 
@@ -963,4 +965,62 @@ fn filtered_lists_are_complete_and_ordered_by_their_scale() {
     assert_eq!(levels.len(), hits.len());
     assert!(levels.is_sorted(), "spells are ordered by level");
     assert_eq!(levels.first(), Some(&0));
+}
+
+/// The corpus with one homebrew file, parsed homebrew only, noting which
+/// `data/` files are read.
+struct HomebrewOnDisk {
+    read: std::cell::RefCell<Vec<String>>,
+}
+
+impl DataSource for HomebrewOnDisk {
+    async fn value(&self, path: &str) -> Result<Value, String> {
+        self.read.borrow_mut().push(path.to_string());
+        DiskSource.value(path).await
+    }
+
+    async fn homebrew(&self) -> Result<Brew, String> {
+        let file = serde_json::json!({
+            "monster": [{
+                "name": "Brew Goblin",
+                "source": "TestBrew",
+                "_copy": { "name": "Goblin", "source": "MM" },
+            }],
+            "spell": [{ "name": "Brew Bolt", "source": "TestBrew", "level": 1, "entries": ["Zap."] }],
+        });
+        Ok(Brew::new(
+            vec![("homebrew/test.json".to_string(), file)],
+            &BTreeSet::from(["testbrew".to_string()]),
+        ))
+    }
+
+    fn brew_only(&self) -> bool {
+        true
+    }
+}
+
+/// Parsing only the homebrew reads just the `data/` files it copies from,
+/// and resolves its copies against them.
+#[test]
+fn homebrew_parses_on_its_own() {
+    let source = HomebrewOnDisk {
+        read: Default::default(),
+    };
+    let mut brew = futures::executor::block_on(parse_library_from(&source, |_| {})).expect("homebrew should parse");
+    brew.retain_sources(|code| code.eq_ignore_ascii_case("TestBrew"));
+    assert_eq!(
+        *source.read.borrow(),
+        ["bestiary/index.json", "bestiary/bestiary-mm.json"]
+    );
+    let names: Vec<&str> = brew.monsters.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Brew Goblin"]);
+    assert!(brew.monsters[0].hp.is_some(), "the copy takes the Goblin's hit points");
+    assert_eq!(brew.spells.len(), 1);
+
+    let mut joined = library().clone();
+    let official = joined.monsters.len();
+    joined.append(brew);
+    assert_eq!(joined.monsters.len(), official + 1);
+    joined.retain_sources(|code| !code.eq_ignore_ascii_case("TestBrew"));
+    assert_eq!(joined.monsters.len(), official);
 }
