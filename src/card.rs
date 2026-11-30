@@ -31,7 +31,10 @@ pub fn source_badge_classes(source: &str, lib: &Library) -> &'static str {
 /// The colors of a homebrew source's tag.
 pub const HOMEBREW_BADGE: &str = "bg-teal-50 text-teal-700 ring-1 ring-inset ring-teal-200";
 
-/// The kind + source tag pair shown inline after an entity's title; they
+/// The shape and type of a tag.
+const TAG: &str = "rounded px-1.75 py-0.5 align-middle text-[10px] font-medium uppercase tracking-wide";
+
+/// The source + kind tag pair shown inline after an entity's title; they
 /// wrap along with the title text. The three core rulebooks get
 /// their own gold tag color since nearly every card traces back to one of
 /// them; every source tag's tooltip names its sourcebook in full where
@@ -40,13 +43,13 @@ pub fn kind_source_tags(kind: EntityKind, source: &str, lib: &Library) -> Elemen
     let source_classes = source_badge_classes(source, lib);
     let source_title = lib.source_full_name(source).unwrap_or(source).to_string();
     rsx! {
-        span { class: "ml-1.5 rounded px-1.75 py-0.5 align-middle text-[10px] font-medium uppercase tracking-wide {kind.badge_classes()}",
-            title: "{kind.label()}",
-            "{kind.label()}"
-        }
-        span { class: "ml-1 rounded px-1.75 py-0.5 align-middle text-[10px] font-medium uppercase tracking-wide {source_classes}",
+        span { class: "ml-1.5 {TAG} {source_classes}",
             title: "{source_title}",
             "{lib.source_label(source)}"
+        }
+        span { class: "ml-1 {TAG} {kind.badge_classes()}",
+            title: "{kind.label()}",
+            "{kind.label()}"
         }
     }
 }
@@ -171,7 +174,8 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
 
     rsx! {
         div { class: "flex items-center gap-2 py-0.5",
-            div { class: "min-w-0 flex-1 text-base font-bold leading-tight",
+            // One line, whose overflow fades out before the pin toggle.
+            div { class: "min-w-0 flex-1 overflow-hidden whitespace-nowrap text-base font-bold leading-tight [mask-image:linear-gradient(to_right,black_calc(100%-1.5rem),transparent)]",
                 {title_link(kind, &source, &name, ctx)}
                 if let Some(subtitle) = subtitle {
                     span { class: "ml-2 text-sm font-normal text-gray-600", "{subtitle}" }

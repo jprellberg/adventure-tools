@@ -904,6 +904,9 @@
   .bg-yellow-100 {
     background-color: var(--color-yellow-100);
   }
+  .\[mask-image\:linear-gradient\(to_right\,black_calc\(100\%-1\.5rem\)\,transparent\)\] {
+    mask-image: linear-gradient(to right,black calc(100% - 1.5rem),transparent);
+  }
   .p-1 {
     padding: calc(var(--spacing) * 1);
   }
