@@ -248,6 +248,17 @@ fn SearchHeader() -> Element {
         (false, true) => "text-amber-800 hover:bg-amber-200",
         (false, false) => "text-gray-400 hover:text-gray-600",
     };
+    // The empty search field names the filters set, which its search applies.
+    let library = use_context::<LibrarySignal>();
+    let placeholder = library
+        .read()
+        .as_ref()
+        .map(|lib| filters.read().summary(&lib.search_index))
+        .filter(|parts| !parts.is_empty())
+        .map_or_else(
+            || "Search the reference database…".to_string(),
+            |parts| format!("Search {}…", parts.join(" · ")),
+        );
     let in_results = view == Some(View::Results);
     // The search field leaves room for the buttons inside it at its end.
     let inner_buttons =
@@ -330,7 +341,7 @@ fn SearchHeader() -> Element {
                         input {
                             class: "w-full rounded-full border border-gray-300 py-2 pl-4 {input_padding} text-sm outline-none focus:border-gray-400 [&::-webkit-search-cancel-button]:appearance-none",
                             r#type: "search",
-                            placeholder: "Search the reference database…",
+                            placeholder: "{placeholder}",
                             value: "{search_input}",
                             id: "search-input",
                             autofocus: true,
