@@ -9,7 +9,9 @@ use dioxus::prelude::{Signal, WritableExt};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
-use crate::model::copy::{class_feature_key, resolve_copies, resolve_copies_by, subclass_feature_key, subclass_key};
+use crate::model::copy::{
+    class_feature_key, name_source_key, resolve_copies, resolve_copies_by, subclass_feature_key, subclass_key,
+};
 use crate::model::{
     Action, Background, BookMeta, Class, ClassFeature, Condition, Feat, Hazard, Item, Monster, Object, Other, Race,
     Spell,
@@ -235,19 +237,20 @@ async fn fetch_index(src: &impl DataSource, path: &str) -> Result<BTreeMap<Strin
     serde_json::from_value(value).map_err(|e| format!("parsing {path}: {e}"))
 }
 
-/// Every array named in `keys`, concatenated across all of `dir`'s
-/// index-listed files and the homebrew. When only the homebrew is parsed,
+/// Every array named in `keys`, concatenated across all of the files listed
+/// in the `index` (a `data/`-relative path) and the homebrew. When only the homebrew is parsed,
 /// just the files it copies from are read.
 async fn indexed_arrays(
     src: &impl DataSource,
     brew: &Brew,
-    dir: &str,
+    index_path: &str,
     keys: &[&str],
 ) -> Result<Vec<Vec<Value>>, String> {
+    let dir = index_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let copied = brew.copied(keys);
     let mut index = match src.brew_only() && copied.is_empty() {
         true => BTreeMap::new(),
-        false => fetch_index(src, &format!("{dir}/index.json")).await?,
+        false => fetch_index(src, index_path).await?,
     };
     if src.brew_only() {
         index.retain(|listed, _| copied.contains(&listed.to_lowercase()));
@@ -280,12 +283,72 @@ async fn arrays(src: &impl DataSource, brew: &Brew, path: &str, keys: &[&str]) -
 }
 
 async fn load_monsters(src: &impl DataSource, brew: &Brew) -> Result<Vec<Monster>, String> {
-    let raw = indexed_arrays(src, brew, "bestiary", &["monster"]).await?.remove(0);
-    Ok(from_values(resolve_copies(raw)))
+    let raw = indexed_arrays(src, brew, "bestiary/index.json", &["monster"])
+        .await?
+        .remove(0);
+    let fluff = indexed_arrays(src, brew, "bestiary/fluff-index.json", &["monsterFluff"])
+        .await?
+        .remove(0);
+    let fluff: HashMap<String, Value> = resolve_copies(fluff)
+        .into_iter()
+        .filter_map(|f| Some((name_source_key(&f)?, f)))
+        .collect();
+    let mut monsters = resolve_copies(raw);
+    for monster in &mut monsters {
+        attach_fluff(monster, &fluff);
+    }
+    Ok(from_values(monsters))
+}
+
+/// Sets a monster's `fluff` to its lore and pictures: those given inline,
+/// where those of the `monsterFluff` entry it names in `_monsterFluff`
+/// take precedence and those of the one named in `_appendMonsterFluff` are
+/// added; otherwise those of the `monsterFluff` entry of its own name and
+/// source.
+fn attach_fluff(monster: &mut Value, fluff: &HashMap<String, Value>) {
+    let named = |v: &Value| {
+        name_source_key(v)
+            .and_then(|k| fluff.get(&k))
+            .and_then(Value::as_object)
+    };
+    let parts = |f: &Map<String, Value>| -> Map<String, Value> {
+        f.iter()
+            .filter(|(k, v)| matches!(k.as_str(), "entries" | "images") && v.is_array())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let Some(Value::Object(inline)) = monster.as_object_mut().and_then(|m| m.remove("fluff")) else {
+        if let Some(own) = named(monster).map(parts).filter(|p| !p.is_empty()) {
+            monster["fluff"] = Value::Object(own);
+        }
+        return;
+    };
+    let mut out = parts(&inline);
+    if let Some(base) = inline.get("_monsterFluff").and_then(named) {
+        out.extend(parts(base));
+    }
+    for (part, more) in inline
+        .get("_appendMonsterFluff")
+        .and_then(named)
+        .map(parts)
+        .unwrap_or_default()
+    {
+        match (out.get_mut(&part), more) {
+            (Some(Value::Array(have)), Value::Array(more)) => have.extend(more),
+            (_, more) => {
+                out.insert(part, more);
+            }
+        }
+    }
+    if !out.is_empty() {
+        monster["fluff"] = Value::Object(out);
+    }
 }
 
 async fn load_spells(src: &impl DataSource, brew: &Brew) -> Result<Vec<Spell>, String> {
-    let raw = indexed_arrays(src, brew, "spells", &["spell"]).await?.remove(0);
+    let raw = indexed_arrays(src, brew, "spells/index.json", &["spell"])
+        .await?
+        .remove(0);
     Ok(from_values(resolve_copies(raw)))
 }
 
@@ -362,7 +425,7 @@ async fn load_classes(
         indexed_arrays(
             src,
             brew,
-            "class",
+            "class/index.json",
             &["class", "classFeature", "subclass", "subclassFeature"],
         )
         .await?,

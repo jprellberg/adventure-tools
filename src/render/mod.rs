@@ -6,7 +6,9 @@
 //! `entries` one deeper. Named blocks shallower than depth 2 are headings;
 //! from depth 2 on the name is a bold lead-in running into the first
 //! paragraph ("**Cleave.** If you hit a creature..."), which keeps a deep
-//! rules outline like the weapon Mastery Properties compact.
+//! rules outline like the weapon Mastery Properties compact. Entries shown
+//! under a heading of a statblock render their sections nested, at the
+//! context's depth like any other block.
 
 mod inline;
 
@@ -38,6 +40,8 @@ pub struct RenderCtx<'a> {
     pub current: Option<(EntityKind, &'a str, &'a str)>,
     pub hover: HoverSignal,
     pub depth: i32,
+    /// Whether a `section` sits at the context's depth instead of the top.
+    pub nested_sections: bool,
     /// The sources switched on, which an unsourced link prefers.
     pub sources: Signal<SourceSelection>,
 }
@@ -53,12 +57,22 @@ impl<'a> RenderCtx<'a> {
             current: None,
             hover,
             depth: 1,
+            nested_sections: false,
             sources,
         }
     }
 
     pub fn with_depth(self, depth: i32) -> Self {
         RenderCtx { depth, ..self }
+    }
+
+    /// Renders sections at the context's depth, for entries shown under a
+    /// heading of their own.
+    pub fn with_nested_sections(self) -> Self {
+        RenderCtx {
+            nested_sections: true,
+            ..self
+        }
     }
 
     /// [`Library::find_preferring`] the sources switched on.
@@ -142,7 +156,10 @@ fn render_block(b: &EntriesBlock, ctx: RenderCtx) -> Element {
         "item" | "itemSub" | "actions" => return render_list_item(b, ctx),
         _ => {}
     }
-    let depth = if b.kind == "section" { -1 } else { ctx.depth };
+    let depth = match b.kind == "section" && !ctx.nested_sections {
+        true => -1,
+        false => ctx.depth,
+    };
     let inner = ctx.with_depth(depth + 1);
     if depth >= 2 {
         return render_lead_in_block(name, &b.entries, inner);
@@ -435,7 +452,7 @@ fn render_image(o: &Map<String, Value>, ctx: RenderCtx) -> Element {
     let credit = str_at(o, "credit").map(String::from);
     rsx! {
         figure { class: "mb-1.5",
-            img { class: "mx-auto max-h-64 max-w-full rounded", src: "{src}", alt: "{title}", loading: "lazy" }
+            img { class: "mx-auto max-h-64 max-w-full rounded in-[.detail]:max-h-128", src: "{src}", alt: "{title}", loading: "lazy" }
             if !title.is_empty() || credit.is_some() {
                 figcaption { class: "text-center text-[11px] text-gray-500",
                     {render_inline(&title, ctx)}

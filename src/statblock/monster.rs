@@ -6,7 +6,8 @@ use dioxus::prelude::*;
 use serde_json::{Map, Value};
 
 use crate::data::EntityRef;
-use crate::model::bestiary::{AbilityScore, Hp, Monster, NamedEntries};
+use crate::model::bestiary::{AbilityScore, Fluff, Hp, Monster, NamedEntries};
+use crate::model::entry::EntriesBlock;
 use crate::model::Entry;
 use crate::render::{
     render_entries, render_inline, render_lead_in_block, render_spellcasting, render_values, RenderCtx,
@@ -147,7 +148,67 @@ pub fn render_monster_body(m: &Monster, ctx: RenderCtx) -> Element {
                 {render_inline(&treasure_text(&m.treasure), ctx)}
             }
         }
+        if let Some(fluff) = &m.fluff {
+            {render_fluff(fluff, ctx)}
+        }
     }
+}
+
+/// The monster's lore as sections of the statblock, one per [`lore_parts`],
+/// with the lore's own headings nested below theirs, followed by its
+/// pictures.
+fn render_fluff(fluff: &Fluff, ctx: RenderCtx) -> Element {
+    let parts = lore_parts(without_stat_lists(&fluff.entries));
+    rsx! {
+        for (i , (title , entries)) in parts.iter().enumerate() {
+            div { key: "{i}",
+                {section_heading(title, None, ctx)}
+                {render_entries(entries, ctx.with_depth(1).with_nested_sections())}
+            }
+        }
+        {render_entries(&fluff.images, ctx)}
+    }
+}
+
+/// The lore split at its top-level named blocks, each titled with its name
+/// and holding what follows it up to the next; what comes before the first
+/// is titled "Description".
+fn lore_parts(entries: Vec<Entry>) -> Vec<(String, Vec<Entry>)> {
+    let mut parts: Vec<(String, Vec<Entry>)> = Vec::new();
+    for entry in entries {
+        match entry {
+            Entry::Block(mut block)
+                if matches!(block.kind.as_str(), "section" | "entries")
+                    && block.name.as_deref().is_some_and(|n| !n.trim().is_empty()) =>
+            {
+                let title = block.name.take().unwrap_or_default();
+                parts.push((title, vec![Entry::Block(block)]));
+            }
+            entry => match parts.last_mut() {
+                Some((_, part)) => part.push(entry),
+                None => parts.push(("Description".to_string(), vec![entry])),
+            },
+        }
+    }
+    parts
+}
+
+/// `entries` without the lists of a section's "Habitat:" and "Treasure:",
+/// which the statblock already shows.
+fn without_stat_lists(entries: &[Entry]) -> Vec<Entry> {
+    let is_stat =
+        |e: &Entry| matches!(e, Entry::Block(b) if matches!(b.name.as_deref(), Some("Habitat:" | "Treasure:")));
+    entries
+        .iter()
+        .filter(|e| !matches!(e, Entry::List(l) if !l.items.is_empty() && l.items.iter().all(is_stat)))
+        .map(|e| match e {
+            Entry::Block(b) if b.kind == "section" => Entry::Block(EntriesBlock {
+                entries: without_stat_lists(&b.entries),
+                ..b.clone()
+            }),
+            e => e.clone(),
+        })
+        .collect()
 }
 
 fn note<'a>(extra: &'a Map<String, Value>, key: &str) -> Option<&'a str> {

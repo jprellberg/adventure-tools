@@ -1376,6 +1376,11 @@
       }
     }
   }
+  .in-\[\.detail\]\:max-h-128 {
+    :where(*:is(.detail)) & {
+      max-height: calc(var(--spacing) * 128);
+    }
+  }
   .lg\:sticky {
     @media (width >= 64rem) {
       position: sticky;

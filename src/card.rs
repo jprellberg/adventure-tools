@@ -264,7 +264,7 @@ pub fn EntityCard(
     };
 
     let size_class = if full {
-        "relative w-full overflow-x-hidden bg-white".to_string()
+        "detail relative w-full overflow-x-hidden bg-white".to_string()
     } else {
         format!(
             "relative {} max-w-full shrink-0 overflow-y-auto overflow-x-hidden rounded border border-gray-50 bg-gray-50 p-2 shadow-sm",

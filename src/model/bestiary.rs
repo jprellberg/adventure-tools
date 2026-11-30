@@ -88,8 +88,21 @@ pub struct Monster {
     pub treasure: Vec<String>,
     #[serde(rename = "summonedBySpell")]
     pub summoned_by_spell: Option<String>,
+    /// The monster's lore and pictures, set from its `monsterFluff` entry
+    /// when the library is created.
+    pub fluff: Option<Fluff>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// What 5etools shows on a monster's "Info" and "Images" tabs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Fluff {
+    #[serde(default, deserialize_with = "super::serde_util::null_as_default")]
+    pub entries: Vec<Entry>,
+    /// `image` entries.
+    #[serde(default, deserialize_with = "super::serde_util::null_as_default")]
+    pub images: Vec<Entry>,
 }
 
 /// An ability score: a plain number, or `{ special: "..." }` for creatures

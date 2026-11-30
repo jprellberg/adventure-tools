@@ -272,6 +272,7 @@ fn known_fields(kind: EntityKind) -> &'static [&'static str] {
             "environment",
             "treasure",
             "summonedBySpell",
+            "fluff",
             "traitHeader",
             "actionHeader",
             "bonusHeader",
@@ -1023,4 +1024,22 @@ fn homebrew_parses_on_its_own() {
     assert_eq!(joined.monsters.len(), official + 1);
     joined.retain_sources(|code| !code.eq_ignore_ascii_case("TestBrew"));
     assert_eq!(joined.monsters.len(), official);
+}
+
+/// A monster carries the lore and pictures of its `monsterFluff` entry,
+/// with the entry's own `_copy` resolved.
+#[test]
+fn monsters_carry_their_fluff() {
+    let EntityRef::Monster(zealot) = find(EntityKind::Bestiary, "PaBTSO", "Aberrant Zealot") else {
+        panic!()
+    };
+    let fluff = zealot.fluff.as_ref().expect("the zealot has fluff");
+    assert!(!fluff.entries.is_empty());
+    assert_eq!(fluff.images.len(), 1);
+
+    let EntityRef::Monster(abjurer) = find(EntityKind::Bestiary, "AU", "Abjurer Archmage") else {
+        panic!()
+    };
+    let entries = &abjurer.fluff.as_ref().expect("the copy has fluff").entries;
+    assert!(entries.len() > 1, "the copied Archmages text follows the prepended one");
 }
