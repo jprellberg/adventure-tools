@@ -296,7 +296,7 @@ fn SearchHeader() -> Element {
             }
         }
         header { class: "fixed inset-x-0 top-0 z-40 flex items-start justify-center gap-1 px-4 py-2.5 {header_state}",
-            div { class: "pointer-events-auto min-w-0 max-w-xl flex-1 rounded-2xl border p-1.5 {card_state}",
+            div { class: "pointer-events-auto min-w-0 max-w-xl flex-1 rounded-2xl border py-1.5 {card_state}",
                 div { class: "flex items-center gap-2",
                     // The pins button, with the button unpinning everything
                     // joined to its right in the pinned view, the two icons
