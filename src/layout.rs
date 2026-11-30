@@ -147,14 +147,14 @@ fn PageTitle() -> Element {
 /// user navigates. Clicking or typing into it while another view is showing
 /// opens the search results so the results it produces are visible
 /// immediately; ESC or the clear button returns to the view they were
-/// opened from. The button to its left opens the pinned view, the one at
-/// its right end the sources (tinted blue while a data update is
-/// available, which the sources view offers).
+/// opened from. The buttons to its right open the pinned view and the
+/// sources (tinted blue while a data update is available, which the sources
+/// view offers).
 #[component]
 fn SearchHeader() -> Element {
     let mut search_input = use_context::<SearchInput>().0;
     let update_available = use_context::<Signal<UpdateAvailable>>();
-    let mut pins = use_context::<Pins>();
+    let pins = use_context::<Pins>();
     let mut filters_open = use_signal(|| false);
     let nav = use_navigator();
     let router = router();
@@ -218,9 +218,8 @@ fn SearchHeader() -> Element {
 
     // Instead of holding focus (which makes text unselectable), the search
     // input takes it back when the user types anywhere outside another text
-    // field - or, inside a filter list, that list's search field does, and
-    // on a page with a search field of its own (`data-page-search`), that
-    // field. Escape anywhere but in that field goes to the search input.
+    // field - or, inside a filter list, that list's search field does.
+    // Escape anywhere goes to the search input.
     use_hook(|| {
         document::eval(
             r#"
@@ -237,16 +236,14 @@ fn SearchHeader() -> Element {
                     const t = e.target;
                     if (!search || e.ctrlKey || e.metaKey || e.altKey) return;
                     if (e.key === "Escape") {
-                        if (t !== search && !(t.closest && t.closest("[data-page-search]"))) {
+                        if (t !== search) {
                             search.focus();
                             search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
                         }
                         return;
                     }
                     const list = (t.closest && t.closest("[data-filter-list]")) || (lastList && lastList.isConnected && lastList);
-                    const input = (list && list.querySelector(".filter-search"))
-                        || document.querySelector("[data-page-search]")
-                        || search;
+                    const input = (list && list.querySelector(".filter-search")) || search;
                     if (t === input) return;
                     const field = "input:not([type=checkbox]):not([type=range]), textarea, select, [contenteditable]";
                     if (t.closest && t.closest(field)) return;
@@ -288,11 +285,9 @@ fn SearchHeader() -> Element {
             || "Search the reference database…".to_string(),
             |parts| format!("Search {}…", parts.join(" · ")),
         );
-    let in_results = view == Some(View::Results);
     // The search field leaves room for the buttons inside it at its end.
-    let inner_buttons =
-        usize::from(!search_input.read().is_empty()) + usize::from(in_results) + usize::from(in_results && filtered);
-    let input_padding = ["pr-4", "pr-10", "pr-[4.5rem]", "pr-[6.25rem]"][inner_buttons];
+    let inner_buttons = usize::from(!search_input.read().is_empty()) + usize::from(filtered);
+    let input_padding = ["pr-10", "pr-[4.5rem]", "pr-[6.25rem]"][inner_buttons];
 
     // While the filter menu is open the header only frames the menu, so the
     // page stays visible (dimmed by the backdrop) on either side of it.
@@ -303,7 +298,7 @@ fn SearchHeader() -> Element {
     };
     let card_state = if filters_open() {
         // The filter area reaches down to the bottom of the viewport.
-        "flex max-h-[calc(100dvh-1.25rem)] flex-col border-gray-300 bg-white"
+        "flex max-h-[calc(100dvh-1rem)] flex-col border-gray-300 bg-white"
     } else {
         "border-transparent"
     };
@@ -315,57 +310,11 @@ fn SearchHeader() -> Element {
                 onclick: move |_| filters_open.set(false),
             }
         }
-        header { class: "fixed inset-x-0 top-0 z-40 flex items-start justify-center gap-1 px-4 py-2.5 {header_state}",
-            div { class: "pointer-events-auto min-w-0 max-w-xl flex-1 rounded-2xl border py-1.5 {card_state}",
+        header { class: "fixed inset-x-0 top-0 z-40 flex items-start justify-center gap-1 px-4 py-2 {header_state}",
+            // The card's padding is offset by its margin, so that the search
+            // bar stays in place when the card's border appears around it.
+            div { class: "pointer-events-auto -mx-2 min-w-0 max-w-[calc(36rem+1rem)] flex-1 rounded-2xl border p-2 {card_state}",
                 div { class: "flex items-center gap-2",
-                    // The pins button, with the button unpinning everything
-                    // joined to its right in the pinned view, the two icons
-                    // drawn towards the divider between them. Hidden, like
-                    // the sources button, while the filter menu is open.
-                    div {
-                        class: "flex h-9 shrink-0 overflow-hidden rounded-full border border-gray-300 hover:border-gray-400",
-                        class: if filters_open() { "hidden" },
-                        button {
-                            class: "flex items-center text-sm leading-none {view_button(view == Some(View::Pins))}",
-                            class: if view == Some(View::Pins) { "w-10 justify-end pr-2.5" } else { "w-[2.125rem] justify-center" },
-                            title: "Pinned entities",
-                            aria_label: "Pinned entities",
-                            aria_pressed: view == Some(View::Pins),
-                            onclick: move |_| {
-                                nav.push(Route::Pins {
-                                    pins: PinList(pins.list.peek().clone()),
-                                });
-                            },
-                            "📌"
-                        }
-                        if view == Some(View::Pins) {
-                            button {
-                                class: "flex w-10 items-center justify-start border-l border-gray-300 bg-white pl-2.5 leading-none text-gray-500 hover:text-gray-800 disabled:text-gray-300",
-                                title: "Unpin everything",
-                                aria_label: "Unpin everything",
-                                disabled: pins.list.read().is_empty(),
-                                onclick: move |_| async move {
-                                    let confirmed = document::eval("return confirm('Unpin every entity?')")
-                                        .join::<bool>()
-                                        .await
-                                        .unwrap_or(false);
-                                    if confirmed {
-                                        pins.set(Vec::new());
-                                    }
-                                },
-                                svg {
-                                    class: "h-4 w-4",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "1.75",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3" }
-                                }
-                            }
-                        }
-                    }
                     div { class: "relative min-w-0 flex-1",
                         input {
                             class: "w-full rounded-full border border-gray-300 py-2 pl-4 {input_padding} text-sm outline-none focus:border-gray-400 [&::-webkit-search-cancel-button]:appearance-none",
@@ -406,10 +355,9 @@ fn SearchHeader() -> Element {
                                 }
                             },
                         }
-                        // The clear button and, in the search results, the
-                        // filter button (with the reset button joined to its
-                        // left while something is filtered out) sit inside
-                        // the search field's end.
+                        // The clear button and the filter button (with the
+                        // reset button joined to its left while something is
+                        // filtered out) sit inside the search field's end.
                         div { class: "absolute inset-y-0 right-1 flex items-center gap-0.5",
                             if !search_input.read().is_empty() {
                                 button {
@@ -424,8 +372,7 @@ fn SearchHeader() -> Element {
                                     "✕"
                                 }
                             }
-                            if in_results {
-                                div {
+                            div {
                                     class: "flex h-7 overflow-hidden rounded-full",
                                     class: if filtered { "bg-amber-100" },
                                     if filtered {
@@ -452,7 +399,11 @@ fn SearchHeader() -> Element {
                                         title: "Filters",
                                         aria_label: "Filters",
                                         aria_expanded: filters_open(),
-                                        onclick: move |_| filters_open.set(!filters_open()),
+                                        // Elsewhere, it opens the search results with the menu.
+                                        onclick: move |_| {
+                                            open_search();
+                                            filters_open.set(!filters_open());
+                                        },
                                         svg {
                                             class: "h-4 w-4",
                                             view_box: "0 0 24 24",
@@ -463,8 +414,22 @@ fn SearchHeader() -> Element {
                                         }
                                     }
                                 }
-                            }
                         }
+                    }
+                    // The pins and sources buttons are hidden while the
+                    // filter menu is open, so that it takes the full width.
+                    button {
+                        class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {view_button(view == Some(View::Pins))}",
+                        class: if filters_open() { "hidden" },
+                        title: "Pinned entities",
+                        aria_label: "Pinned entities",
+                        aria_pressed: view == Some(View::Pins),
+                        onclick: move |_| {
+                            nav.push(Route::Pins {
+                                pins: PinList(pins.list.peek().clone()),
+                            });
+                        },
+                        "📌"
                     }
                     button {
                         class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {sources_state}",
@@ -552,7 +517,7 @@ fn FilterPanel() -> Element {
     };
 
     rsx! {
-        div { class: "mt-1.5 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain border-t border-gray-200 px-1 pb-1 pt-2.5",
+        div { class: "mt-2 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain border-t border-gray-200 px-1 pt-2.5",
             if let Some(warning) = filter_warning(&current) {
                 p { class: "rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800",
                     "⚠ {warning}"
@@ -703,19 +668,15 @@ const ROW_OVERSCAN: usize = 15;
 /// columns, all of them rendered (`columns-*` to show them in full, or a
 /// scrolling grid); a list that scrolls is `max-h-40` high, or with `fill`
 /// takes the height left in its flex column; `children` are
-/// [`ListAction`]s beside the search field. With `page_search`, the search
-/// field is the page's own: it has the focus, typing anywhere on the page
-/// goes to it, and ESC clears it.
+/// [`ListAction`]s beside the search field.
 #[component]
 pub fn MultiSelect(
     options: Vec<SelectOption>,
     columns: Option<&'static str>,
     fill: Option<bool>,
-    page_search: Option<bool>,
     on_toggle: EventHandler<usize>,
     children: Element,
 ) -> Element {
-    let page_search = page_search.unwrap_or(false);
     let fill = fill.unwrap_or(false);
     // Options laid out in columns are few enough to render in full.
     let layout = match (columns, fill) {
@@ -765,12 +726,6 @@ pub fn MultiSelect(
                     r#type: "text",
                     placeholder: "Type to filter…",
                     value: "{query}",
-                    "data-page-search": page_search.then_some("true"),
-                    onmounted: move |e| async move {
-                        if page_search {
-                            let _ = e.set_focus(true).await;
-                        }
-                    },
                     oninput: move |e| {
                         query.set(e.value());
                         // A new filter starts at the top of the list.
@@ -780,20 +735,10 @@ pub fn MultiSelect(
                         );
                     },
                     onkeydown: move |e| {
-                        match e.key() {
-                            Key::Enter => {
-                                if let Some(i) = first_visible {
-                                    on_toggle.call(i);
-                                }
+                        if e.key() == Key::Enter {
+                            if let Some(i) = first_visible {
+                                on_toggle.call(i);
                             }
-                            Key::Escape if page_search => {
-                                query.set(String::new());
-                                viewport.write().0 = 0.0;
-                                document::eval(
-                                    "document.querySelector('[data-page-search]')?.closest('[data-filter-list]')?.querySelector('.overflow-y-auto')?.scrollTo(0, 0);",
-                                );
-                            }
-                            _ => {}
                         }
                     },
                 }

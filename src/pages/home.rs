@@ -40,9 +40,31 @@ pub fn PinnedPage() -> Element {
         .filter(|(_, entity)| sources.read().shown(entity.source()))
         .map(|(kind, entity)| (kind, entity.source().to_string(), entity.name().to_string()))
         .collect();
+    let count = pins.list.read().len();
     rsx! {
         div { class: "w-full", {entities(&known, viewport(), Some(dragged))} }
+        p { class: "mt-6 text-center text-xs text-gray-400",
+            "{count} pinned · "
+            button {
+                class: "underline hover:text-gray-700",
+                onclick: move |_| unpin_all(pins),
+                "unpin all"
+            }
+        }
     }
+}
+
+/// Unpins every entity, once the user confirms it.
+fn unpin_all(mut pins: Pins) {
+    spawn(async move {
+        let confirmed = document::eval("return confirm('Unpin every entity?')")
+            .join::<bool>()
+            .await
+            .unwrap_or(false);
+        if confirmed {
+            pins.set(Vec::new());
+        }
+    });
 }
 
 /// The search results for `query`; with nothing typed, everything the

@@ -110,7 +110,6 @@ pub fn SourcesPage() -> Element {
             MultiSelect {
                 options,
                 fill: true,
-                page_search: true,
                 on_toggle: {
                     let lib = lib.clone();
                     let official = official.clone();
