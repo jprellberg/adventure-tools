@@ -21,6 +21,6 @@ pub fn EntityDetailPage(target: Option<EntityTarget>) -> Element {
         };
     }
     rsx! {
-        div { class: "mx-auto max-w-2xl", EntityCard { kind, source, name, full: true } }
+        div { class: "mx-auto max-w-xl", EntityCard { kind, source, name, full: true } }
     }
 }
