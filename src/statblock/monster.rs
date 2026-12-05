@@ -136,6 +136,13 @@ pub fn render_monster_body(m: &Monster, ctx: RenderCtx) -> Element {
                 {render_inline(&format!("{{@spell {spell}}}"), ctx)}
             }
         }
+        {render_fluff(m, ctx)}
+    }
+}
+
+/// The monster's habitat and treasure lines.
+fn habitat_and_treasure(m: &Monster, ctx: RenderCtx) -> Element {
+    rsx! {
         if !m.environment.is_empty() {
             p { class: "leading-snug",
                 strong { class: "font-semibold", "Habitat: " }
@@ -148,25 +155,34 @@ pub fn render_monster_body(m: &Monster, ctx: RenderCtx) -> Element {
                 {render_inline(&treasure_text(&m.treasure), ctx)}
             }
         }
-        if let Some(fluff) = &m.fluff {
-            {render_fluff(fluff, ctx)}
-        }
     }
 }
 
 /// The monster's lore as sections of the statblock, one per [`lore_parts`],
-/// with the lore's own headings nested below theirs, followed by its
-/// pictures.
-fn render_fluff(fluff: &Fluff, ctx: RenderCtx) -> Element {
-    let parts = lore_parts(without_stat_lists(&fluff.entries));
+/// with the lore's own headings nested below theirs and its habitat and
+/// treasure at the top of the first (in a "Description" section of their own
+/// when there is no lore), followed by its pictures.
+fn render_fluff(m: &Monster, ctx: RenderCtx) -> Element {
+    let (entries, images): (&[Entry], &[Entry]) =
+        m.fluff.as_ref().map_or((&[], &[]), |f: &Fluff| (&f.entries, &f.images));
+    let parts = lore_parts(without_stat_lists(entries));
+    let stats = habitat_and_treasure(m, ctx);
+    let has_stats = !m.environment.is_empty() || !m.treasure.is_empty();
     rsx! {
+        if parts.is_empty() && has_stats {
+            {section_heading("Description", None, ctx)}
+            {stats.clone()}
+        }
         for (i , (title , entries)) in parts.iter().enumerate() {
             div { key: "{i}",
                 {section_heading(title, None, ctx)}
+                if i == 0 {
+                    {stats.clone()}
+                }
                 {render_entries(entries, ctx.with_depth(1).with_nested_sections())}
             }
         }
-        {render_entries(&fluff.images, ctx)}
+        {render_entries(images, ctx)}
     }
 }
 
@@ -194,7 +210,7 @@ fn lore_parts(entries: Vec<Entry>) -> Vec<(String, Vec<Entry>)> {
 }
 
 /// `entries` without the lists of a section's "Habitat:" and "Treasure:",
-/// which the statblock already shows.
+/// which the statblock shows from the monster's own fields.
 fn without_stat_lists(entries: &[Entry]) -> Vec<Entry> {
     let is_stat =
         |e: &Entry| matches!(e, Entry::Block(b) if matches!(b.name.as_deref(), Some("Habitat:" | "Treasure:")));
