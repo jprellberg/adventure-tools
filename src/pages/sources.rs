@@ -93,9 +93,7 @@ pub fn SourcesPage() -> Element {
         .collect();
 
     rsx! {
-        // As high as the window below the header (`main`'s `pt-20 pb-4`), so
-        // that the list fills what the notices above it leave.
-        div { class: "mx-auto flex h-[calc(100dvh-6rem)] w-full max-w-xl flex-col",
+        div { class: "mx-auto w-full max-w-xl",
             if update_available {
                 ActionNotice {
                     button: "Update",
@@ -109,7 +107,7 @@ pub fn SourcesPage() -> Element {
             HomebrewProgress {}
             MultiSelect {
                 options,
-                fill: true,
+                full: true,
                 on_toggle: {
                     let lib = lib.clone();
                     let official = official.clone();

@@ -666,22 +666,22 @@ const ROW_OVERSCAN: usize = 15;
 /// the first match. `on_toggle` gets the index of the option clicked;
 /// `columns` are Tailwind classes to lay the options out in several
 /// columns, all of them rendered (`columns-*` to show them in full, or a
-/// scrolling grid); a list that scrolls is `max-h-40` high, or with `fill`
-/// takes the height left in its flex column; `children` are
-/// [`ListAction`]s beside the search field.
+/// scrolling grid); `full` shows every option in a single column, as tall as
+/// they are, so that the page scrolls rather than the list; otherwise the
+/// list scrolls and is `max-h-40` high; `children` are [`ListAction`]s
+/// beside the search field.
 #[component]
 pub fn MultiSelect(
     options: Vec<SelectOption>,
     columns: Option<&'static str>,
-    fill: Option<bool>,
+    full: Option<bool>,
     on_toggle: EventHandler<usize>,
     children: Element,
 ) -> Element {
-    let fill = fill.unwrap_or(false);
-    // Options laid out in columns are few enough to render in full.
-    let layout = match (columns, fill) {
+    let full = full.unwrap_or(false);
+    let layout = match (columns, full) {
         (Some(c), _) => format!("{c} gap-0"),
-        (None, true) => "min-h-0 flex-1 overflow-y-auto".to_string(),
+        (None, true) => String::new(),
         (None, false) => "max-h-40 overflow-y-auto".to_string(),
     };
     let mut query = use_signal(String::new);
@@ -701,7 +701,7 @@ pub fn MultiSelect(
         })
         .collect();
     let first_visible = visible.first().map(|(i, _)| *i);
-    let (shown, above, below) = if columns.is_some() {
+    let (shown, above, below) = if columns.is_some() || full {
         (0..visible.len(), 0, 0)
     } else {
         let (top, height) = viewport();
@@ -718,7 +718,6 @@ pub fn MultiSelect(
     rsx! {
         div {
             class: "rounded-lg border border-gray-200 bg-white",
-            class: if fill { "flex min-h-0 flex-1 flex-col" },
             "data-filter-list": true,
             div { class: "flex items-center gap-2 border-b border-gray-200 px-2 py-1",
                 input {
