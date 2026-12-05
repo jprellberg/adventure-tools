@@ -121,14 +121,16 @@ pub fn SourcesPage() -> Element {
         .collect();
 
     rsx! {
-        div { class: "mx-auto w-full max-w-xl",
+        // As high as the window below the header (`main`'s `pt-20 pb-4`), so
+        // that the list fills what the notices above it leave.
+        div { class: "mx-auto flex h-[calc(100dvh-6rem)] w-full max-w-xl flex-col",
             LoadNotice {}
             p { class: "mb-2 px-1 text-xs text-gray-500",
                 "Entities of the sources switched off are hidden everywhere. Homebrew sources are downloaded when switched on."
             }
             MultiSelect {
                 options,
-                full: true,
+                fill: true,
                 on_toggle: {
                     let lib = lib.clone();
                     let official = official.clone();
