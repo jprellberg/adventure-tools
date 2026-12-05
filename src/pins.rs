@@ -50,6 +50,12 @@ impl PinId {
         hash ^= hash >> 29;
         PinId(hash & ((1 << ID_BITS) - 1))
     }
+
+    /// Which of the [`crate::data::BUCKETS`] buckets of the stored library
+    /// holds the entity.
+    pub fn bucket(self) -> u16 {
+        (self.0 % u64::from(crate::data::BUCKETS)) as u16
+    }
 }
 
 /// The pins in order, written as their concatenated ids (the route segment of

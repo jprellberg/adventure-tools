@@ -5,8 +5,9 @@
 
 use dioxus::prelude::*;
 
+use crate::data::load::LoadStatus;
 use crate::data::{is_base_source, EntityRef, Library};
-use crate::layout::LoadingNotice;
+use crate::layout::LoadingStatus;
 use crate::pages::sources::{ActionNotice, ErrorNotice};
 use crate::pins::Pins;
 use crate::render::RenderCtx;
@@ -14,7 +15,7 @@ use crate::routes::{EntityKind, Route};
 use crate::sources::SourceSelection;
 use crate::state::LibrarySignal;
 use crate::viewport::Viewport;
-use crate::{EntityTarget, HomebrewLoad, HoverSignal, Reload, ReloadRequest};
+use crate::{EntityTarget, HoverSignal, Reload, ReloadRequest};
 
 /// The colors of a source's tag: the core rulebooks, the homebrew sources
 /// and every other source each have their own.
@@ -149,9 +150,7 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
     let library = use_context::<LibrarySignal>();
     let hover = use_context::<HoverSignal>();
     let mut pins = use_context::<Pins>();
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
     let Some(entity) = lib.find_ci(kind, Some(&source), &name) else {
         return rsx! {};
     };
@@ -199,25 +198,21 @@ pub fn EntityRow(kind: EntityKind, source: String, name: String) -> Element {
 /// What a card says when the library has no `name` of `source`. For a
 /// homebrew source that is switched off, it offers to switch it on (whether
 /// the source has such an entity is only known once it is loaded), and
-/// shows the progress while it loads.
+/// says so while the library is loading (it may be in a part not loaded
+/// yet), and why loading failed if it did.
 #[component]
 fn NotFound(source: String, name: String) -> Element {
     let library = use_context::<LibrarySignal>();
     let mut sources = use_context::<Signal<SourceSelection>>();
     let reload = use_context::<ReloadRequest>();
-    let HomebrewLoad { busy, progress } = use_context::<HomebrewLoad>();
-    let not_found = rsx! {
-        ErrorNotice { "{name} ({source}) not found." }
-    };
-    let Some(brew) = library.read().as_ref().and_then(|lib| {
-        lib.homebrew
-            .iter()
-            .find(|s| s.code.eq_ignore_ascii_case(&source))
-            .cloned()
-    }) else {
-        return not_found;
-    };
-    if !sources.read().homebrew_enabled(&brew.code) {
+    let status = use_context::<Signal<LoadStatus>>();
+    let brew = library
+        .read()
+        .homebrew
+        .iter()
+        .find(|s| s.code.eq_ignore_ascii_case(&source))
+        .cloned();
+    if let Some(brew) = brew.filter(|brew| !sources.read().homebrew_enabled(&brew.code)) {
         return rsx! {
             ActionNotice {
                 button: "Switch it on",
@@ -231,15 +226,19 @@ fn NotFound(source: String, name: String) -> Element {
             }
         };
     }
-    let text = progress();
-    match (text.is_empty(), busy()) {
-        (true, _) => not_found,
-        (false, true) => rsx! {
-            LoadingNotice { text }
+    // It may be in a part of the library that is still loading.
+    let status = status.read();
+    if status.busy() {
+        return rsx! {
+            LoadingStatus {}
+        };
+    }
+    match &status.error {
+        Some(error) => rsx! {
+            ErrorNotice { "Loading the library failed: {error}" }
         },
-        // Why loading the homebrew failed.
-        (false, false) => rsx! {
-            ErrorNotice { "{text}" }
+        None => rsx! {
+            ErrorNotice { "{name} ({source}) not found." }
         },
     }
 }
@@ -259,9 +258,7 @@ pub fn EntityCard(
     // search shows up to 60 cards, but only the few on screen are worth
     // rendering. Cards have a fixed size, so the empty ones keep the layout.
     let mut visible = use_signal(|| full);
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
 
     let size_class = if full {
         "detail relative w-full overflow-x-hidden bg-white".to_string()

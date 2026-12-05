@@ -232,13 +232,7 @@ fn format_duration(v: &Value) -> String {
 /// Who can cast the spell: the "Classes:", "Subclasses:", "Species:" ...
 /// lines, from the corpus' spell source lookup.
 fn spell_sources(s: &Spell, ctx: RenderCtx) -> Vec<(String, String)> {
-    let Some(entry) = ctx
-        .library
-        .spell_lookup
-        .get(&s.source.to_lowercase())
-        .and_then(|by_name| by_name.get(&s.name.to_lowercase()))
-        .and_then(Value::as_object)
-    else {
+    let Some(entry) = ctx.library.spell_sources(&s.source, &s.name).and_then(Value::as_object) else {
         return Vec::new();
     };
     let mut out = Vec::new();

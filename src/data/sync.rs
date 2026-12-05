@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use dioxus::prelude::{Signal, WritableExt};
+use super::load::Progress;
 use futures::stream::{self, StreamExt};
 
 use super::github::RemoteFile;
@@ -42,8 +42,8 @@ pub async fn cached_file_count() -> Result<usize, String> {
 /// only files that are new or whose content changed (by git blob sha) and
 /// removing files that no longer exist, reporting which file is in flight via
 /// `progress`.
-pub async fn sync_files(sha: &str, mut progress: Signal<String>) -> Result<(), String> {
-    progress.set("Fetching file list...".to_string());
+pub async fn sync_files(sha: &str, mut progress: Progress) -> Result<(), String> {
+    progress.report("Fetching the list of data files…", 0.0);
     let remote = github::fetch_data_file_list(sha).await?;
     let known: HashMap<String, String> = match db::get(db::STORE_META, KEY_FILE_SHAS).await? {
         Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
@@ -64,7 +64,9 @@ pub async fn sync_files(sha: &str, mut progress: Signal<String>) -> Result<(), S
         async move {
             let content = github::fetch_data_file(sha, &file.path).await?;
             done.set(done.get() + 1);
-            progress.set(format!("Downloading data ({}/{total}): {}", done.get(), file.path));
+            let mut progress = progress;
+            let task = format!("Downloading data ({}/{total}): {}", done.get(), file.path);
+            progress.report(task, done.get() as f64 / total as f64);
             Ok::<_, String>((file.path.clone(), content))
         }
     });
@@ -72,7 +74,7 @@ pub async fn sync_files(sha: &str, mut progress: Signal<String>) -> Result<(), S
         stream::iter(fetches).buffer_unordered(CONCURRENCY).collect().await;
     let downloaded = results.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-    progress.set("Saving to local cache...".to_string());
+    progress.report("Saving the data…", 1.0);
     db::write_many(db::STORE_FILES, downloaded, removed).await?;
     let shas: HashMap<&str, &str> = remote.iter().map(|f| (f.path.as_str(), f.blob_sha.as_str())).collect();
     let shas = serde_json::to_string(&shas).map_err(|e| e.to_string())?;

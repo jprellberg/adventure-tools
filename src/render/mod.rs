@@ -803,7 +803,7 @@ fn render_reference(kind: &str, o: &Map<String, Value>, ctx: RenderCtx) -> Eleme
     let (title, entries): (String, Vec<Entry>) = match kind {
         "refClassFeature" => {
             let level = part(3).and_then(|l| l.parse::<u8>().ok());
-            match lib.class_features.iter().find(|f| {
+            match lib.class_features().find(|f| {
                 f.name.eq_ignore_ascii_case(name)
                     && part(1).is_none_or(|c| f.class_name.eq_ignore_ascii_case(c))
                     && part(2).is_none_or(|s| f.class_source.eq_ignore_ascii_case(s))
@@ -815,7 +815,7 @@ fn render_reference(kind: &str, o: &Map<String, Value>, ctx: RenderCtx) -> Eleme
         }
         "refSubclassFeature" => {
             let level = part(5).and_then(|l| l.parse::<u8>().ok());
-            match lib.subclass_features.iter().find(|f| {
+            match lib.subclass_features().find(|f| {
                 f.name.eq_ignore_ascii_case(name)
                     && part(1).is_none_or(|c| f.class_name.eq_ignore_ascii_case(c))
                     && part(2).is_none_or(|s| f.class_source.eq_ignore_ascii_case(s))

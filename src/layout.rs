@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use crate::data::load::LoadStatus;
 use crate::pins::{PinList, Pins};
 use crate::render::{render_entity_preview, RenderCtx};
 use crate::routes::{EntityKind, Route, View};
@@ -58,30 +59,88 @@ fn follow_route() {
     }));
 }
 
-/// The page: the header, and below it the route's view - or, until there
-/// is a library to show it from, what loading the library is doing (the
-/// header works meanwhile, and what is typed into it is searched for once
-/// the library is there).
+/// The page: the header, and below it the route's view, which shows what
+/// of the library is loaded so far while the rest loads in the background.
 #[component]
 pub fn RootLayout() -> Element {
     crate::viewport::provide_viewport();
     follow_route();
-    let library = use_context::<LibrarySignal>();
-    let progress = use_context::<crate::LoadProgress>().0;
 
     rsx! {
         PageTitle {}
         div { class: "min-h-screen bg-white",
             SearchHeader {}
             main { class: "px-4 pb-4 pt-20",
-                if library.read().is_some() {
-                    Outlet::<Route> {}
-                } else {
-                    LoadingNotice { text: progress() }
-                }
+                Outlet::<Route> {}
             }
             HoverPopupOverlay {}
         }
+    }
+}
+
+/// The button opening the sources view. It is a pie chart of the progress
+/// while the library is being loaded, and tinted blue while a data update
+/// is available (which the sources view offers) or red when loading failed.
+#[component]
+fn SourcesButton(pressed: bool, hidden: bool) -> Element {
+    let status = use_context::<Signal<LoadStatus>>();
+    let update_available = use_context::<Signal<UpdateAvailable>>()().0;
+    let nav = use_navigator();
+    let status = status.read();
+    let percent = status.busy().then(|| (status.done * 100.0).round());
+    let (state, title) = if let Some(percent) = percent {
+        let base = if pressed { "bg-gray-100" } else { "bg-white" };
+        (
+            format!("border-blue-300 {base}"),
+            format!("Sources - {} ({percent}%)", status.task),
+        )
+    } else if status.error.is_some() {
+        (
+            "border-red-300 bg-red-100".to_string(),
+            "Sources - loading the data failed".to_string(),
+        )
+    } else if update_available {
+        (
+            "border-blue-300 bg-blue-100 hover:border-blue-400".to_string(),
+            "Sources - a data update is available".to_string(),
+        )
+    } else if pressed {
+        ("bg-gray-100".to_string(), "Sources".to_string())
+    } else {
+        (
+            "bg-white grayscale hover:grayscale-0".to_string(),
+            "Sources".to_string(),
+        )
+    };
+    rsx! {
+        button {
+            class: "relative h-9 w-9 shrink-0 overflow-hidden rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {state}",
+            class: if hidden { "hidden" },
+            title: "{title}",
+            aria_label: "{title}",
+            aria_pressed: pressed,
+            onclick: move |_| {
+                nav.push(Route::Sources {});
+            },
+            // The pie is an element of its own, which goes away with the
+            // loading.
+            if let Some(percent) = percent {
+                span {
+                    class: "absolute inset-0",
+                    style: "background: conic-gradient(#93c5fd {percent}%, transparent 0)",
+                }
+            }
+            span { class: "relative", "📚" }
+        }
+    }
+}
+
+/// What loading the library is doing, as a [`LoadingNotice`].
+#[component]
+pub fn LoadingStatus() -> Element {
+    let status = use_context::<Signal<LoadStatus>>();
+    rsx! {
+        LoadingNotice { text: status.read().task.clone() }
     }
 }
 
@@ -117,9 +176,7 @@ fn PageTitle() -> Element {
             if !query.0.trim().is_empty() {
                 parts.push(format!("“{}”", query.0.trim()));
             }
-            if let Some(lib) = &lib {
-                parts.extend(filters.read().summary(&lib.search_index));
-            }
+            parts.extend(filters.read().summary(&lib.search_index));
             if parts.is_empty() {
                 "Search".to_string()
             } else {
@@ -131,8 +188,7 @@ fn PageTitle() -> Element {
             None => "Entity".to_string(),
         },
         Route::Book { source, .. } => lib
-            .as_ref()
-            .and_then(|lib| lib.book(source))
+            .book(source)
             .map_or_else(|| source.clone(), |book| book.name.clone()),
         Route::Sources {} => "Sources".to_string(),
         Route::NotFound { .. } => "Not found".to_string(),
@@ -148,12 +204,10 @@ fn PageTitle() -> Element {
 /// opens the search results so the results it produces are visible
 /// immediately; ESC or the clear button returns to the view they were
 /// opened from. The buttons to its right open the pinned view and the
-/// sources (tinted blue while a data update is available, which the sources
-/// view offers).
+/// sources (see [`SourcesButton`]).
 #[component]
 fn SearchHeader() -> Element {
     let mut search_input = use_context::<SearchInput>().0;
-    let update_available = use_context::<Signal<UpdateAvailable>>();
     let pins = use_context::<Pins>();
     let mut filters_open = use_signal(|| false);
     let nav = use_navigator();
@@ -199,18 +253,6 @@ fn SearchHeader() -> Element {
         } else {
             "bg-white grayscale hover:grayscale-0"
         }
-    };
-    let sources_state = if view == Some(View::Sources) {
-        "bg-gray-100"
-    } else if update_available().0 {
-        "border-blue-300 bg-blue-100 hover:border-blue-400"
-    } else {
-        view_button(false)
-    };
-    let sources_title = if update_available().0 {
-        "Sources - a data update is available"
-    } else {
-        "Sources"
     };
     // Bumped on every keystroke so a pending debounce task can tell it's
     // been superseded and skip committing its now-stale value.
@@ -276,15 +318,12 @@ fn SearchHeader() -> Element {
     };
     // The empty search field names the filters set, which its search applies.
     let library = use_context::<LibrarySignal>();
-    let placeholder = library
-        .read()
-        .as_ref()
-        .map(|lib| filters.read().summary(&lib.search_index))
-        .filter(|parts| !parts.is_empty())
-        .map_or_else(
-            || "Search the reference database…".to_string(),
-            |parts| format!("Search {}…", parts.join(" · ")),
-        );
+    let summary = filters.read().summary(&library.read().search_index);
+    let placeholder = if summary.is_empty() {
+        "Search the reference database…".to_string()
+    } else {
+        format!("Search {}…", summary.join(" · "))
+    };
     // The search field leaves room for the buttons inside it at its end.
     let inner_buttons = usize::from(!search_input.read().is_empty()) + usize::from(filtered);
     let input_padding = ["pr-10", "pr-[4.5rem]", "pr-[6.25rem]"][inner_buttons];
@@ -431,17 +470,7 @@ fn SearchHeader() -> Element {
                         },
                         "📌"
                     }
-                    button {
-                        class: "h-9 w-9 shrink-0 rounded-full border border-gray-300 text-sm leading-none hover:border-gray-400 {sources_state}",
-                        class: if filters_open() { "hidden" },
-                        title: sources_title,
-                        aria_label: sources_title,
-                        aria_pressed: view == Some(View::Sources),
-                        onclick: move |_| {
-                            nav.push(Route::Sources {});
-                        },
-                        "📚"
-                    }
+                    SourcesButton { pressed: view == Some(View::Sources), hidden: filters_open() }
                 }
                 if filters_open() {
                     FilterPanel {}
@@ -458,9 +487,7 @@ fn SearchHeader() -> Element {
 fn FilterPanel() -> Element {
     let library = use_context::<LibrarySignal>();
     let mut filters = use_context::<Signal<Filters>>();
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
     let current = filters.read().clone();
 
     let kinds: Vec<SelectOption> = EntityKind::all()
@@ -893,9 +920,7 @@ fn HoverPopupOverlay() -> Element {
     let Some((target, x, y)) = hover.read().clone() else {
         return rsx! {};
     };
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
     let ctx = RenderCtx::new(&lib, HoverSignal(hover));
 
     rsx! {

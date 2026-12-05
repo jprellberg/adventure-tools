@@ -4,7 +4,7 @@
 //! Grenade even though its letters aren't contiguous.
 //!
 //! Everything a query compares against is lowercased once, when the
-//! library is loaded ([`SearchIndex`]), so a search allocates nothing per
+//! library is loaded (a [`BucketIndex`] per part of it), so a search allocates nothing per
 //! entity; only the best [`MAX_RESULTS`] matches are kept, in a bounded heap
 //! (all of them when there is no query and the filters narrow the results
 //! down, so that a filtered list such as a class's spells is complete).
@@ -15,7 +15,8 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
-use crate::data::{is_base_source, EntityRef, Library};
+use crate::data::{is_base_source, Entities, EntityRef, Library, SpellLookup};
+use crate::pins::PinId;
 use crate::routes::EntityKind;
 use crate::sources::SourceSelection;
 use crate::statblock::format::{cr_string, cr_to_number, habitat_name, title_case};
@@ -150,7 +151,7 @@ const RARITIES: [&str; 10] = [
 
 /// The facet values of an entity: a monster's habitats,
 /// an item's rarity, the classes that can cast a spell.
-fn facet_values(entity: &EntityRef, library: &Library) -> Vec<(Facet, Box<str>)> {
+fn facet_values(entity: &EntityRef, lookup: &SpellLookup) -> Vec<(Facet, Box<str>)> {
     match entity {
         EntityRef::Monster(m) => m
             .environment
@@ -159,8 +160,7 @@ fn facet_values(entity: &EntityRef, library: &Library) -> Vec<(Facet, Box<str>)>
             .collect(),
         EntityRef::Item(i) => i.rarity.iter().map(|r| (Facet::Rarity, title_case(r).into())).collect(),
         EntityRef::Spell(s) => {
-            let classes = library
-                .spell_lookup
+            let classes = lookup
                 .get(&s.source.to_lowercase())
                 .and_then(|by_name| by_name.get(&s.name.to_lowercase()))
                 .and_then(|entry| entry.get("class"))
@@ -524,10 +524,9 @@ impl FromStr for Filters {
 }
 
 /// One entity's searchable text, lowercased.
-#[derive(Clone)]
 struct IndexEntry {
     kind: EntityKind,
-    /// The entity's position in `Library::entities_of(kind)`.
+    /// The entity's position in its bucket's `Entities::entities_of(kind)`.
     position: usize,
     name: Box<str>,
     source: Box<str>,
@@ -538,10 +537,65 @@ struct IndexEntry {
     facets: Box<[(Facet, Box<str>)]>,
 }
 
-/// The lowercased search text of every entity, in `EntityKind::all()` order.
+/// The lowercased search text of the entities of one bucket of the
+/// library, in `EntityKind::all()` order, and what the filter menu offers
+/// for them.
+#[derive(Default)]
+pub struct BucketIndex {
+    entries: Vec<IndexEntry>,
+    /// Where each entity is in the bucket, by its id; should two share an
+    /// id, the first one wins.
+    pub ids: HashMap<PinId, (EntityKind, usize)>,
+    sources: HashSet<Box<str>>,
+    facet_options: HashMap<Facet, HashSet<Box<str>>>,
+    scale_steps: HashMap<Scale, Vec<(Box<str>, f64)>>,
+}
+
+impl BucketIndex {
+    /// Indexes `entities`, whose spells' classes are looked up in `lookup`.
+    pub fn build(entities: &Entities, lookup: &SpellLookup) -> Self {
+        let mut index = BucketIndex::default();
+        for kind in EntityKind::all() {
+            for (position, entity) in entities.entities_of(kind).enumerate() {
+                index.ids.entry(entity.id(kind)).or_insert((kind, position));
+                if !index.sources.contains(entity.source()) {
+                    index.sources.insert(entity.source().into());
+                }
+                // Nameless entities have no title to click, nor an address.
+                if entity.name().trim().is_empty() {
+                    continue;
+                }
+                let facets = facet_values(&entity, lookup);
+                for (facet, value) in &facets {
+                    index.facet_options.entry(*facet).or_default().insert(value.clone());
+                }
+                let scale = scale_value(&entity);
+                if let Some((scale, label, value)) = &scale {
+                    index
+                        .scale_steps
+                        .entry(*scale)
+                        .or_default()
+                        .push((label.clone(), *value));
+                }
+                index.entries.push(IndexEntry {
+                    kind,
+                    position,
+                    name: entity.name().to_lowercase().into(),
+                    source: entity.source().to_lowercase().into(),
+                    keywords: entity.keywords().into_iter().map(|k| k.to_lowercase().into()).collect(),
+                    scale_value: scale.map(|(_, _, value)| value),
+                    facets: facets.into(),
+                });
+            }
+        }
+        index
+    }
+}
+
+/// What the filter menu offers for the whole library, merged from its
+/// buckets' indexes.
 #[derive(Clone, Default)]
 pub struct SearchIndex {
-    entries: Vec<IndexEntry>,
     /// Lowercased kind labels, indexed by `EntityKind as usize`.
     kind_labels: Vec<Box<str>>,
     /// Every source code in the library: the core rulebooks first, then the rest, each sorted case-insensitively.
@@ -554,35 +608,20 @@ pub struct SearchIndex {
 }
 
 impl SearchIndex {
-    pub fn build(library: &Library) -> Self {
-        let mut entries = Vec::new();
-        let mut sources = HashSet::new();
-        let mut facet_options: HashMap<Facet, HashSet<Box<str>>> = HashMap::new();
+    pub fn merge<'a>(buckets: impl Iterator<Item = &'a BucketIndex>) -> Self {
+        let mut sources: HashSet<&str> = HashSet::new();
+        let mut facet_options: HashMap<Facet, HashSet<&str>> = HashMap::new();
         let mut scale_steps: HashMap<Scale, Vec<(Box<str>, f64)>> = HashMap::new();
-        for kind in EntityKind::all() {
-            for (position, entity) in library.entities_of(kind).enumerate() {
-                sources.insert(entity.source());
-                // Nameless entities have no title to click, nor an address.
-                if entity.name().trim().is_empty() {
-                    continue;
-                }
-                let facets = facet_values(&entity, library);
-                for (facet, value) in &facets {
-                    facet_options.entry(*facet).or_default().insert(value.clone());
-                }
-                let scale = scale_value(&entity);
-                if let Some((scale, label, value)) = &scale {
-                    scale_steps.entry(*scale).or_default().push((label.clone(), *value));
-                }
-                entries.push(IndexEntry {
-                    kind,
-                    position,
-                    name: entity.name().to_lowercase().into(),
-                    source: entity.source().to_lowercase().into(),
-                    keywords: entity.keywords().into_iter().map(|k| k.to_lowercase().into()).collect(),
-                    scale_value: scale.map(|(_, _, value)| value),
-                    facets: facets.into(),
-                });
+        for bucket in buckets {
+            sources.extend(bucket.sources.iter().map(|s| &**s));
+            for (facet, values) in &bucket.facet_options {
+                facet_options
+                    .entry(*facet)
+                    .or_default()
+                    .extend(values.iter().map(|v| &**v));
+            }
+            for (scale, steps) in &bucket.scale_steps {
+                scale_steps.entry(*scale).or_default().extend(steps.iter().cloned());
             }
         }
         let kind_labels = EntityKind::all().map(|k| k.label().to_lowercase().into()).collect();
@@ -591,7 +630,7 @@ impl SearchIndex {
         let facet_options = facet_options
             .into_iter()
             .map(|(facet, values)| {
-                let mut values: Vec<Box<str>> = values.into_iter().collect();
+                let mut values: Vec<Box<str>> = values.into_iter().map(Box::from).collect();
                 values.sort_by_cached_key(|v| facet_order(facet, v));
                 (facet, values)
             })
@@ -601,7 +640,6 @@ impl SearchIndex {
             steps.dedup_by(|a, b| a.1 == b.1);
         }
         SearchIndex {
-            entries,
             kind_labels,
             sources,
             facet_options,
@@ -642,7 +680,8 @@ impl Needle {
 struct Candidate<'a> {
     cost: i32,
     name: &'a str,
-    entry: usize,
+    /// The bucket and the position of its index entry.
+    entry: (usize, usize),
 }
 
 /// Whitespace-separated words each fuzzy-match against name, kind label,
@@ -674,7 +713,12 @@ pub fn search<'a>(
         MAX_RESULTS
     };
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(MAX_RESULTS + 1);
-    for (i, entry) in index.entries.iter().enumerate() {
+    let buckets = library.buckets();
+    let entries = buckets
+        .iter()
+        .enumerate()
+        .flat_map(|(b, bucket)| bucket.index.entries.iter().enumerate().map(move |(i, e)| ((b, i), e)));
+    for (i, entry) in entries {
         if !filters.kind_shown(entry.kind)
             || !sources.shown(&entry.source)
             || facet_kinds.first().is_some_and(|kind| *kind != entry.kind)
@@ -727,16 +771,21 @@ pub fn search<'a>(
     let mut chosen = best.into_sorted_vec();
     // Spells alone are listed by level, monsters alone by CR, then by name.
     if matches!(filters.single_kind(), Some(EntityKind::Spells | EntityKind::Bestiary)) {
-        let scale = |c: &Candidate| index.entries[c.entry].scale_value.unwrap_or(f64::INFINITY);
+        let scale = |c: &Candidate| {
+            buckets[c.entry.0].index.entries[c.entry.1]
+                .scale_value
+                .unwrap_or(f64::INFINITY)
+        };
         chosen.sort_by(|a, b| scale(a).total_cmp(&scale(b)).then_with(|| a.name.cmp(b.name)));
     }
     chosen
         .into_iter()
         .filter_map(|c| {
-            let entry = &index.entries[c.entry];
+            let bucket = &buckets[c.entry.0];
+            let entry = &bucket.index.entries[c.entry.1];
             Some(SearchHit {
                 kind: entry.kind,
-                entity: library.entity_at(entry.kind, entry.position)?,
+                entity: bucket.entities.entity_at(entry.kind, entry.position)?,
             })
         })
         .collect()

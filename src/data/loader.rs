@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use dioxus::prelude::{Signal, WritableExt};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
@@ -17,12 +16,11 @@ use crate::model::{
     Spell,
 };
 use crate::routes::EntityKind;
-use crate::search::SearchIndex;
 
 use super::books;
 use super::homebrew::PREFIX;
 use super::props::{apply_all_properties, apply_own_properties, expand_item_entries};
-use super::{db, ItemType, Library, SpellLookup};
+use super::{db, Common, Entities, ItemType, SpellLookup};
 
 /// Where the parser reads `data/`-relative JSON files from: the IndexedDB
 /// cache in the app, the checked-out corpus on disk in the tests.
@@ -39,6 +37,11 @@ pub trait DataSource {
     /// only for the entities homebrew copies from (see [`official`]).
     fn brew_only(&self) -> bool {
         false
+    }
+
+    /// Whether the entities of `source` (a code) are kept.
+    fn keeps(&self, _source: &str) -> bool {
+        true
     }
 
     /// Lets the page handle what happened during a step of the parse.
@@ -81,10 +84,12 @@ impl DataSource for CacheSource {
 }
 
 /// The homebrew files of the IndexedDB cache that
-/// `super::homebrew::sync_files` populates, with the few `data/` files they
-/// copy from, read one at a time.
+/// `super::homebrew::sync_files` populates: one of them, with the few
+/// `data/` files it copies from, read one at a time.
 struct HomebrewCache {
-    /// The lowercased codes of the homebrew sources to load.
+    /// The repository path of the file.
+    path: String,
+    /// The lowercased codes of the homebrew sources to load from it.
     enabled: BTreeSet<String>,
 }
 
@@ -97,16 +102,17 @@ impl DataSource for HomebrewCache {
     }
 
     async fn homebrew(&self) -> Result<Brew, String> {
-        let mut files = Vec::new();
-        for path in super::homebrew::stored_files().await?.into_keys() {
-            let path = format!("{PREFIX}{path}");
-            files.push((path.clone(), self.value(&path).await?));
-        }
-        Ok(Brew::new(files, &self.enabled))
+        let path = format!("{PREFIX}{}", self.path);
+        let file = self.value(&path).await?;
+        Ok(Brew::new(vec![(path, file)], &self.enabled))
     }
 
     fn brew_only(&self) -> bool {
         true
+    }
+
+    fn keeps(&self, source: &str) -> bool {
+        self.enabled.contains(&source.to_lowercase())
     }
 
     async fn pause(&self) {
@@ -645,7 +651,6 @@ fn dedupe(kind: EntityKind, items: Vec<Other>) -> Vec<Other> {
 async fn load_other(
     src: &impl DataSource,
     brew: &Brew,
-    subclasses: Vec<Other>,
 ) -> Result<(HashMap<EntityKind, Vec<Other>>, HashMap<String, String>), String> {
     let mut by_kind: HashMap<EntityKind, Vec<Other>> = HashMap::new();
     for (kind, path, keys) in OTHER_SOURCES {
@@ -656,7 +661,6 @@ async fn load_other(
             .collect();
         by_kind.entry(*kind).or_default().extend(from_values::<Other>(raw));
     }
-    by_kind.entry(EntityKind::Subclasses).or_default().extend(subclasses);
     let (rules, tables, book_files) = load_book_content(src, brew).await?;
     by_kind.entry(EntityKind::Rules).or_default().extend(rules);
     // Standalone tables are the curated copies of tables that also sit in books.
@@ -730,94 +734,215 @@ async fn load_spell_lookup(src: &impl DataSource) -> Result<SpellLookup, String>
     serde_json::from_value(value).map_err(|e| format!("parsing spell source lookup: {e}"))
 }
 
-/// Parses every kind of the `data/` files out of the local cache into a
-/// [`Library`] (not indexed), reporting progress. Assumes the cache is
-/// already populated (see `super::sync::sync_files`).
-pub async fn parse_library(mut progress: Signal<String>) -> Result<Library, String> {
-    let source = CacheSource::open().await?;
-    parse_library_from(&source, |message| progress.set(message.to_string())).await
+/// A step of the parse: the kinds of entities it yields, and with them the
+/// parts of the [`Common`] that come from the same files.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    /// The spell source lookup and the list of books, which the other steps'
+    /// entities are indexed and labelled with.
+    Lookups,
+    Classes,
+    Monsters,
+    Spells,
+    Items,
+    Races,
+    Backgrounds,
+    Feats,
+    Conditions,
+    Objects,
+    Actions,
+    Hazards,
+    Other,
 }
 
-/// Parses the entities of the `enabled` homebrew sources (lowercased codes)
-/// out of the local cache into a [`Library`] of their own (not indexed),
-/// resolving their `_copy`s against the `data/` files they copy from.
-pub async fn parse_homebrew(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
-    let source = HomebrewCache { enabled };
-    let mut library = parse_library_from(&source, |message| progress.set(message.to_string())).await?;
-    library.retain_sources(|code| source.enabled.contains(&code.to_lowercase()));
-    Ok(library)
+impl Step {
+    /// The steps after [`Step::Lookups`], in their usual order.
+    const ENTITIES: [Step; 12] = [
+        Step::Classes,
+        Step::Monsters,
+        Step::Spells,
+        Step::Items,
+        Step::Races,
+        Step::Backgrounds,
+        Step::Feats,
+        Step::Conditions,
+        Step::Objects,
+        Step::Actions,
+        Step::Hazards,
+        Step::Other,
+    ];
+
+    /// The step that yields the entities of `kind`.
+    fn of(kind: EntityKind) -> Step {
+        match kind {
+            EntityKind::Classes | EntityKind::Subclasses | EntityKind::ClassFeatures | EntityKind::SubclassFeatures => {
+                Step::Classes
+            }
+            EntityKind::Bestiary => Step::Monsters,
+            EntityKind::Spells => Step::Spells,
+            EntityKind::Items => Step::Items,
+            EntityKind::Races => Step::Races,
+            EntityKind::Backgrounds => Step::Backgrounds,
+            EntityKind::Feats => Step::Feats,
+            EntityKind::Conditions => Step::Conditions,
+            EntityKind::Objects => Step::Objects,
+            EntityKind::Actions => Step::Actions,
+            EntityKind::Hazards => Step::Hazards,
+            _ => Step::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Step::Lookups => "Parsing the books and spell lists…",
+            Step::Classes => "Parsing classes…",
+            Step::Monsters => "Parsing monsters…",
+            Step::Spells => "Parsing spells…",
+            Step::Items => "Parsing items…",
+            Step::Races => "Parsing races…",
+            Step::Backgrounds => "Parsing backgrounds…",
+            Step::Feats => "Parsing feats…",
+            Step::Conditions => "Parsing conditions…",
+            Step::Objects => "Parsing objects…",
+            Step::Actions => "Parsing actions…",
+            Step::Hazards => "Parsing hazards…",
+            Step::Other => "Parsing books, rules and the rest…",
+        }
+    }
 }
 
-/// [`parse_library`] over any [`DataSource`].
-pub async fn parse_library_from(src: &impl DataSource, mut progress: impl FnMut(&str)) -> Result<Library, String> {
-    progress("Parsing homebrew...");
-    src.pause().await;
-    let brew = &src.homebrew().await?;
-    progress("Parsing classes...");
-    src.pause().await;
-    let (classes, class_features, subclasses, subclass_features) = load_classes(src, brew).await?;
-    progress("Parsing monsters...");
-    src.pause().await;
-    let monsters = load_monsters(src, brew).await?;
-    progress("Parsing spells...");
-    src.pause().await;
-    let spells = load_spells(src, brew).await?;
-    let spell_lookup = match src.brew_only() {
-        true => SpellLookup::new(),
-        false => load_spell_lookup(src).await?,
+/// Parses a [`DataSource`] one [`Step`] at a time, so that what each step
+/// yields can be shown before the next one runs.
+pub struct Parser<S> {
+    src: S,
+    brew: Brew,
+    steps: Vec<Step>,
+    done: usize,
+}
+
+impl<S: DataSource> Parser<S> {
+    /// A parser that runs the step yielding the entities of `first` right
+    /// after the lookups.
+    pub async fn new(src: S, first: Option<EntityKind>) -> Result<Self, String> {
+        let brew = src.homebrew().await?;
+        let mut steps = vec![Step::Lookups];
+        let mut rest = Step::ENTITIES.to_vec();
+        if let Some(first) = first.map(Step::of) {
+            rest.retain(|step| *step != first);
+            steps.push(first);
+        }
+        steps.extend(rest);
+        Ok(Parser {
+            src,
+            brew,
+            steps,
+            done: 0,
+        })
+    }
+
+    /// What the next step parses, and how much of the parse is done (0 to 1).
+    pub fn progress(&self) -> (&'static str, f64) {
+        let label = self.steps.get(self.done).map_or("Parsing…", |step| step.label());
+        (label, self.done as f64 / self.steps.len() as f64)
+    }
+
+    /// Runs every step that is left, and joins what they yield.
+    pub async fn collect(mut self) -> Result<(Common, Entities), String> {
+        let (mut common, mut entities) = (Common::default(), Entities::default());
+        while let Some((more_common, more)) = self.next().await? {
+            common.append(more_common);
+            entities.append(more);
+        }
+        Ok((common, entities))
+    }
+
+    /// Runs the next step: what it yields of the [`Common`] and the
+    /// entities, or `None` once every step ran.
+    pub async fn next(&mut self) -> Result<Option<(Common, Entities)>, String> {
+        let Some(step) = self.steps.get(self.done).copied() else {
+            return Ok(None);
+        };
+        self.src.pause().await;
+        let (src, brew) = (&self.src, &self.brew);
+        let mut common = Common::default();
+        let mut entities = Entities::default();
+        match step {
+            Step::Lookups => {
+                if !src.brew_only() {
+                    common.spell_lookup = load_spell_lookup(src).await?;
+                }
+                common.books = load_books(src, brew).await?;
+            }
+            Step::Classes => {
+                let (classes, class_features, subclasses, subclass_features) = load_classes(src, brew).await?;
+                entities.classes = classes;
+                entities.class_features = class_features;
+                entities.subclass_features = subclass_features;
+                let subclasses = dedupe(EntityKind::Subclasses, subclasses);
+                entities.other.insert(EntityKind::Subclasses, subclasses);
+            }
+            Step::Monsters => entities.monsters = load_monsters(src, brew).await?,
+            Step::Spells => entities.spells = load_spells(src, brew).await?,
+            Step::Items => (entities.items, common.item_types) = load_items(src, brew).await?,
+            Step::Races => entities.races = load_races(src, brew).await?,
+            Step::Backgrounds => entities.backgrounds = load_backgrounds(src, brew).await?,
+            Step::Feats => entities.feats = load_feats(src, brew).await?,
+            Step::Conditions => entities.conditions = load_conditions(src, brew).await?,
+            Step::Objects => entities.objects = load_objects(src, brew).await?,
+            Step::Actions => entities.actions = load_actions(src, brew).await?,
+            Step::Hazards => entities.hazards = load_hazards(src, brew).await?,
+            Step::Other => (entities.other, common.book_files) = load_other(src, brew).await?,
+        }
+        entities.retain_sources(|code| src.keeps(code));
+        common.retain_sources(|code| src.keeps(code));
+        self.done += 1;
+        Ok(Some((common, entities)))
+    }
+}
+
+/// The parser of the `data/` files of the local cache (see
+/// `super::sync::sync_files`), running the step of `first` early.
+pub async fn official_parser(first: Option<EntityKind>) -> Result<Parser<impl DataSource>, String> {
+    Parser::new(CacheSource::open().await?, first).await
+}
+
+/// The parser of the cached homebrew file at `path` (see
+/// `super::homebrew::sync_files`), keeping the entities of its `enabled`
+/// sources (lowercased codes), whose `_copy`s it resolves against the
+/// `data/` files they copy from.
+pub async fn homebrew_parser(path: &str, enabled: BTreeSet<String>) -> Result<Parser<impl DataSource>, String> {
+    let source = HomebrewCache {
+        path: path.to_string(),
+        enabled,
     };
-    progress("Parsing items...");
-    src.pause().await;
-    let (items, item_types) = load_items(src, brew).await?;
-    progress("Parsing races...");
-    src.pause().await;
-    let races = load_races(src, brew).await?;
-    progress("Parsing backgrounds...");
-    src.pause().await;
-    let backgrounds = load_backgrounds(src, brew).await?;
-    progress("Parsing feats...");
-    src.pause().await;
-    let feats = load_feats(src, brew).await?;
-    progress("Parsing conditions...");
-    src.pause().await;
-    let conditions = load_conditions(src, brew).await?;
-    progress("Parsing objects...");
-    src.pause().await;
-    let objects = load_objects(src, brew).await?;
-    progress("Parsing actions...");
-    src.pause().await;
-    let actions = load_actions(src, brew).await?;
-    progress("Parsing hazards...");
-    src.pause().await;
-    let hazards = load_hazards(src, brew).await?;
-    progress("Parsing remaining reference data...");
-    src.pause().await;
-    let (other, book_files) = load_other(src, brew, subclasses).await?;
-    progress("Parsing books...");
-    src.pause().await;
-    let books = load_books(src, brew).await?;
+    Parser::new(source, None).await
+}
 
-    Ok(Library {
-        monsters,
-        spells,
-        items,
-        item_types,
-        classes,
-        class_features,
-        subclass_features,
-        races,
-        backgrounds,
-        feats,
-        conditions,
-        objects,
-        actions,
-        hazards,
-        other,
-        spell_lookup,
-        books,
-        book_files,
-        homebrew: Vec::new(),
-        search_index: SearchIndex::default(),
-        pin_index: HashMap::new(),
-    })
+/// Everything `src` holds, parsed in one go.
+#[cfg(test)]
+pub async fn parse_all(src: impl DataSource) -> Result<(Common, Entities), String> {
+    Parser::new(src, None).await?.collect().await
+}
+
+/// A [`DataSource`] lent to a [`Parser`].
+impl<T: DataSource> DataSource for &T {
+    async fn value(&self, path: &str) -> Result<Value, String> {
+        (*self).value(path).await
+    }
+
+    async fn homebrew(&self) -> Result<Brew, String> {
+        (*self).homebrew().await
+    }
+
+    fn brew_only(&self) -> bool {
+        (*self).brew_only()
+    }
+
+    fn keeps(&self, source: &str) -> bool {
+        (*self).keeps(source)
+    }
+
+    async fn pause(&self) {
+        (*self).pause().await
+    }
 }

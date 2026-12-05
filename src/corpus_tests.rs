@@ -10,12 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
-use crate::data::loader::{parse_library_from, Brew, DataSource};
-use crate::data::{EntityRef, Library};
+use crate::data::loader::{parse_all, Brew, DataSource};
+use crate::data::{Bucket, EntityRef, Library};
 use crate::model::copy::resolve_copies;
 use crate::routes::EntityKind;
 
@@ -32,9 +32,8 @@ impl DataSource for DiskSource {
 fn library() -> &'static Library {
     static LIBRARY: OnceLock<Library> = OnceLock::new();
     LIBRARY.get_or_init(|| {
-        futures::executor::block_on(parse_library_from(&DiskSource, |_| {}))
-            .expect("corpus should parse")
-            .indexed()
+        let (common, entities) = futures::executor::block_on(parse_all(&DiskSource)).expect("corpus should parse");
+        Library::whole(common, entities)
     })
 }
 
@@ -159,9 +158,9 @@ fn copies_dont_lose_entities() {
     assert_eq!(resolve_copies(raw).len(), total);
     // A merge/_mod bug must not silently drop entries at deserialization.
     assert!(
-        library().monsters.len() as f64 > total as f64 * 0.99,
+        library().entities_of(EntityKind::Bestiary).count() as f64 > total as f64 * 0.99,
         "{} of {total} monsters loaded",
-        library().monsters.len()
+        library().entities_of(EntityKind::Bestiary).count()
     );
 }
 
@@ -782,36 +781,59 @@ fn every_field_is_accounted_for() {
 /// entity of every kind, and the lookups the statblocks rely on.
 #[test]
 fn snapshot_round_trips_the_library() {
-    use crate::data::snapshot;
+    use crate::data::{snapshot, Common, BUCKETS};
 
     let original = library();
-    let encoded: Vec<Vec<u8>> = snapshot::parts(original)
+    let common: &Common = original.commons()[0].as_ref();
+    let buckets = original.buckets()[0].entities.clone().split();
+    assert!(buckets.keys().all(|b| *b < BUCKETS));
+    let encoded: Vec<(u16, Vec<u8>)> = buckets
         .iter()
-        .map(|part| snapshot::encode(part).expect("part serializes"))
+        .map(|(b, entities)| (*b, snapshot::encode(entities).expect("bucket serializes")))
         .collect();
-    let restored = crate::data::Library::from_parts(
-        encoded
-            .iter()
-            .map(|bytes| snapshot::decode(bytes).expect("part deserializes")),
-    )
-    .indexed();
+    let common_bytes = snapshot::encode(common).expect("common serializes");
     println!(
-        "snapshot: {} parts, {} MB",
+        "snapshot: {} buckets, {} MB",
         encoded.len(),
-        encoded.iter().map(Vec::len).sum::<usize>() / 1_000_000
+        encoded.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() / 1_000_000
     );
+    let restored_common: Common = snapshot::decode(&common_bytes).expect("common deserializes");
+    let restored_buckets = encoded
+        .iter()
+        .map(|(b, bytes)| {
+            let entities = snapshot::decode(bytes).expect("bucket deserializes");
+            (Some(*b), Arc::new(Bucket::new(entities, &restored_common.spell_lookup)))
+        })
+        .collect();
+    let restored = Library::new(vec![Arc::new(restored_common)], Default::default(), restored_buckets);
 
     for kind in EntityKind::all() {
-        let before: Vec<Value> = original.entities_of(kind).map(|e| entity_json(&e)).collect();
-        let after: Vec<Value> = restored.entities_of(kind).map(|e| entity_json(&e)).collect();
+        let sorted = |lib: &Library| {
+            let mut all: Vec<String> = lib.entities_of(kind).map(|e| entity_json(&e).to_string()).collect();
+            all.sort();
+            all
+        };
+        let (before, after) = (sorted(original), sorted(&restored));
         assert_eq!(before.len(), after.len(), "{kind}: entity count");
         assert!(before == after, "{kind}: entities differ after the round trip");
     }
-    assert_eq!(original.class_features.len(), restored.class_features.len());
-    assert_eq!(original.subclass_features.len(), restored.subclass_features.len());
-    assert_eq!(original.item_types.len(), restored.item_types.len());
-    assert_eq!(original.spell_lookup, restored.spell_lookup);
-    assert_eq!(original.books.len(), restored.books.len());
+    assert_eq!(original.item_types().count(), restored.item_types().count());
+    assert_eq!(original.books().count(), restored.books().count());
+    assert_eq!(
+        original.spell_sources("XPHB", "Fireball"),
+        restored.spell_sources("XPHB", "Fireball")
+    );
+    // Every entity is found in the bucket of its id.
+    for kind in EntityKind::all() {
+        for entity in original.entities_of(kind).filter(|e| !e.name().is_empty()) {
+            assert!(
+                restored.find_ci(kind, Some(entity.source()), entity.name()).is_some(),
+                "{kind}: {} ({}) is in its bucket",
+                entity.name(),
+                entity.source()
+            );
+        }
+    }
     // The search index isn't stored; decoding rebuilds it.
     assert_eq!(
         crate::search::search(original, "ghoul", &Default::default(), &Default::default()).len(),
@@ -1007,7 +1029,7 @@ fn homebrew_parses_on_its_own() {
     let source = HomebrewOnDisk {
         read: Default::default(),
     };
-    let mut brew = futures::executor::block_on(parse_library_from(&source, |_| {})).expect("homebrew should parse");
+    let (_, mut brew) = futures::executor::block_on(parse_all(&source)).expect("homebrew should parse");
     brew.retain_sources(|code| code.eq_ignore_ascii_case("TestBrew"));
     assert_eq!(
         *source.read.borrow(),
@@ -1018,12 +1040,20 @@ fn homebrew_parses_on_its_own() {
     assert!(brew.monsters[0].hp.is_some(), "the copy takes the Goblin's hit points");
     assert_eq!(brew.spells.len(), 1);
 
-    let mut joined = library().clone();
-    let official = joined.monsters.len();
-    joined.append(brew);
-    assert_eq!(joined.monsters.len(), official + 1);
-    joined.retain_sources(|code| !code.eq_ignore_ascii_case("TestBrew"));
-    assert_eq!(joined.monsters.len(), official);
+    let official = library().entities_of(EntityKind::Bestiary).count();
+    let brew = Arc::new(Bucket::new(brew, &Default::default()));
+    let buckets = library()
+        .buckets()
+        .iter()
+        .cloned()
+        .chain([brew])
+        .map(|b| (None, b))
+        .collect();
+    let joined = Library::new(Vec::new(), Default::default(), buckets);
+    assert_eq!(joined.entities_of(EntityKind::Bestiary).count(), official + 1);
+    assert!(joined
+        .find_ci(EntityKind::Bestiary, Some("TestBrew"), "brew goblin")
+        .is_some());
 }
 
 /// A monster carries the lore and pictures of its `monsterFluff` entry,

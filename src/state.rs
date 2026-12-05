@@ -4,4 +4,6 @@ use dioxus::prelude::*;
 
 use crate::data::Library;
 
-pub type LibrarySignal = Signal<Option<Rc<Library>>>;
+/// The library: whatever parts of it are loaded so far (see
+/// `crate::data::load`).
+pub type LibrarySignal = Signal<Rc<Library>>;

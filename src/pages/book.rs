@@ -15,6 +15,8 @@ use serde_json::Value;
 use crate::card::kind_source_tags;
 use crate::data;
 use crate::data::books::{block_name, sections};
+use crate::data::load::use_busy;
+use crate::layout::LoadingStatus;
 use crate::model::Entry;
 use crate::render::{render_entry, RenderCtx};
 use crate::routes::{EntityKind, Route};
@@ -64,14 +66,15 @@ fn book_route(source: &str, path: &[usize]) -> Route {
 pub fn BookPage(source: String, section: Vec<String>) -> Element {
     let library = use_context::<LibrarySignal>();
     let hover = use_context::<HoverSignal>();
-    let (book_file, book_id) = library
-        .read()
-        .as_ref()
-        .and_then(|lib| {
-            let id = str_at(&lib.book(&source)?.extra, "id")?.to_string();
-            Some((lib.book_files.get(&source.to_lowercase())?.clone(), id))
-        })
-        .unwrap_or_default();
+    let busy = use_busy();
+    let (book_file, book_id) = {
+        let lib = library.read();
+        lib.book(&source)
+            .and_then(|book| str_at(&book.extra, "id"))
+            .zip(lib.book_file(&source))
+            .map(|(id, file)| (file.to_string(), id.to_string()))
+            .unwrap_or_default()
+    };
     let chapters = use_resource(use_reactive!(|book_file, book_id| async move {
         data::load_book(&book_file, &book_id).await
     }));
@@ -90,10 +93,13 @@ pub fn BookPage(source: String, section: Vec<String>) -> Element {
         document::eval("window.scrollTo(0, 0);");
     }));
 
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
     let Some(book) = lib.book(&source) else {
+        if busy() {
+            return rsx! {
+                LoadingStatus {}
+            };
+        }
         return rsx! {
             p { class: "mt-32 text-center text-gray-400", "No book with source {source}." }
         };

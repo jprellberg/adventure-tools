@@ -384,9 +384,7 @@ fn filter_page(page: &str) -> Option<EntityKind> {
 #[component]
 fn FilterLink(label: String, kind: EntityKind, params: Vec<String>) -> Element {
     let library = use_context::<crate::state::LibrarySignal>();
-    let Some(lib) = library.read().clone() else {
-        return rsx! { "{label}" };
-    };
+    let lib = library.read().clone();
     let (filters, query) = crate::search::Filters::for_link(kind, &params, &lib.search_index);
     rsx! {
         Link {

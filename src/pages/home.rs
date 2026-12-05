@@ -4,6 +4,8 @@
 use dioxus::prelude::*;
 
 use crate::card::{CardSize, EntityCard, EntityRow};
+use crate::data::load::use_busy;
+use crate::layout::LoadingStatus;
 use crate::pins::{PinId, Pins};
 use crate::routes::EntityKind;
 use crate::search::{self, Filters};
@@ -16,13 +18,12 @@ use crate::viewport::Viewport;
 #[component]
 pub fn PinnedPage() -> Element {
     let library = use_context::<LibrarySignal>();
+    let busy = use_busy();
     let sources = use_context::<Signal<SourceSelection>>();
     let pins = use_context::<Pins>();
     let viewport = use_context::<Signal<Viewport>>();
     let dragged = use_signal(|| None::<PinId>);
-    let Some(lib) = library.read().clone() else {
-        return rsx! {};
-    };
+    let lib = library.read().clone();
     if pins.list.read().is_empty() {
         return rsx! {
             p { class: "mt-32 text-center text-gray-400",
@@ -41,8 +42,13 @@ pub fn PinnedPage() -> Element {
         .map(|(kind, entity)| (kind, entity.source().to_string(), entity.name().to_string()))
         .collect();
     let count = pins.list.read().len();
+    // Pins whose parts of the library are still loading.
+    let loading = busy() && pins.list.read().iter().any(|id| lib.pinned(*id).is_none());
     rsx! {
         div { class: "w-full", {entities(&known, viewport(), Some(dragged))} }
+        if loading {
+            LoadingStatus {}
+        }
         p { class: "mt-6 text-center text-xs text-gray-400",
             "{count} pinned · "
             button {
@@ -72,24 +78,26 @@ fn unpin_all(mut pins: Pins) {
 #[component]
 pub fn ResultsPage(query: ReadSignal<String>) -> Element {
     let library = use_context::<LibrarySignal>();
+    let busy = use_busy();
     let filters = use_context::<Signal<Filters>>();
     let sources = use_context::<Signal<SourceSelection>>();
     let viewport = use_context::<Signal<Viewport>>();
     // The hits are recomputed only when the query, the filters, the sources
     // or the library change, not on every render of this page.
     let hits = use_memo(move || {
-        let Some(lib) = library.read().clone() else {
-            return Vec::new();
-        };
+        let lib = library.read().clone();
         search::search(&lib, &query.read(), &filters.read(), &sources.read())
             .into_iter()
             .map(|hit| (hit.kind, hit.entity.source().to_string(), hit.entity.name().to_string()))
             .collect::<Vec<_>>()
     });
-    if library.read().is_none() {
-        return rsx! {};
-    }
     let hits = hits.read();
+    // More results may come with the parts of the library still loading.
+    if hits.is_empty() && busy() {
+        return rsx! {
+            LoadingStatus {}
+        };
+    }
     if hits.is_empty() {
         let q = query.read();
         return rsx! {

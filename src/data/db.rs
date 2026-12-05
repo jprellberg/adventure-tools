@@ -21,7 +21,7 @@ pub const STORE_FILES: &str = "files";
 pub const STORE_META: &str = "meta";
 /// The serialized parsed library (see `super::snapshot`), one part per key.
 pub const STORE_SNAPSHOT: &str = "snapshot";
-/// The serialized library of the enabled homebrew sources, likewise.
+/// The serialized library of each homebrew file, keyed by its path.
 pub const STORE_HOMEBREW_SNAPSHOT: &str = "homebrew_snapshot";
 
 /// Opens (creating/upgrading as needed) the app's single IndexedDB database.
@@ -159,4 +159,34 @@ pub async fn count(store: &str) -> Result<usize, String> {
     tx.done().await.map_err(|e| e.to_string())?;
     db.close();
     Ok(keys.len())
+}
+
+/// The byte value of `key` in `store`, if there is one.
+pub async fn get_bytes(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+    Ok(get_raw(store, key)
+        .await?
+        .filter(|v| !v.is_undefined())
+        .map(|v| Uint8Array::new(&v).to_vec()))
+}
+
+pub async fn put_bytes(store: &str, key: &str, value: &[u8]) -> Result<(), String> {
+    put_raw(store, key, &Uint8Array::from(value)).await
+}
+
+/// Deletes the entries of `store` under `keys`, in one transaction.
+pub async fn delete_many(store: &str, keys: Vec<String>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let db = open().await?;
+    let tx = db
+        .transaction(&[store], TransactionMode::ReadWrite)
+        .map_err(|e| e.to_string())?;
+    let s = tx.store(store).map_err(|e| e.to_string())?;
+    for key in keys {
+        s.delete(JsValue::from_str(&key)).await.map_err(|e| e.to_string())?;
+    }
+    tx.done().await.map_err(|e| e.to_string())?;
+    db.close();
+    Ok(())
 }

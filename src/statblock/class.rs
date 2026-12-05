@@ -85,8 +85,7 @@ pub fn render_subclass(sub: &Other, header: Element, ctx: RenderCtx) -> Element 
     let features: Vec<&ClassFeature> = {
         let mut list: Vec<&ClassFeature> = ctx
             .library
-            .subclass_features
-            .iter()
+            .subclass_features()
             .filter(|f| {
                 f.class_name.eq_ignore_ascii_case(class_name)
                     && f.class_source.eq_ignore_ascii_case(class_source)
@@ -514,7 +513,7 @@ fn feature_list(class_name: &str, class_source: &str, refs: &[FeatureRef], ctx: 
     let features: Vec<&ClassFeature> = refs
         .iter()
         .filter_map(|r| {
-            ctx.library.class_features.iter().find(|f| {
+            ctx.library.class_features().find(|f| {
                 f.level == r.level
                     && f.name.eq_ignore_ascii_case(&r.name)
                     && f.class_name.eq_ignore_ascii_case(class_name)

@@ -2,34 +2,37 @@ pub mod books;
 pub mod db;
 mod github;
 pub mod homebrew;
+pub mod load;
 pub mod loader;
 mod props;
 pub mod snapshot;
 mod sync;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::model::{
     Action, Background, BookMeta, Class, ClassFeature, Condition, Feat, Hazard, Item, Monster, Object, Other, Race,
     Spell,
 };
 use crate::routes::EntityKind;
-use dioxus::prelude::{Signal, WritableExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::pins::PinId;
-use crate::search::SearchIndex;
+use crate::search::{BucketIndex, SearchIndex};
 
-/// The full parsed reference library: every source found in the cached
-/// `data/` tree, read-only. It is cached as [`snapshot::Part`]s.
-#[derive(Clone, Default)]
-pub struct Library {
+/// How many buckets the stored library of the `data/` files is split into,
+/// by the hash of each entity's kind, source and name (its [`PinId`]), so
+/// that the bucket of a given entity can be read before the others.
+pub const BUCKETS: u16 = 256;
+
+/// The entities of a library, or of a part of it, by kind.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Entities {
     pub monsters: Vec<Monster>,
     pub spells: Vec<Spell>,
     pub items: Vec<Item>,
-    pub item_types: Vec<ItemType>,
     pub classes: Vec<Class>,
     pub class_features: Vec<ClassFeature>,
     pub subclass_features: Vec<ClassFeature>,
@@ -43,20 +46,51 @@ pub struct Library {
     /// Every kind that shares the minimal name/source/page/entries shape,
     /// keyed by the kind it belongs to.
     pub other: HashMap<EntityKind, Vec<Other>>,
+}
+
+/// What a library holds besides its entities: the lookups the statblocks
+/// rely on and the list of books.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Common {
+    pub item_types: Vec<ItemType>,
     pub spell_lookup: SpellLookup,
     pub books: Vec<BookMeta>,
     /// The cache key of the file each book's or adventure's text is in, by
     /// its lowercased source.
     pub book_files: HashMap<String, String>,
+}
+
+/// A part of the library: some of its entities, with their search index.
+pub struct Bucket {
+    pub entities: Entities,
+    pub index: BucketIndex,
+}
+
+impl Bucket {
+    /// Indexes `entities`, whose spells' classes are looked up in `lookup`.
+    pub fn new(entities: Entities, lookup: &SpellLookup) -> Self {
+        let index = BucketIndex::build(&entities, lookup);
+        Bucket { entities, index }
+    }
+}
+
+/// The parsed reference library, read-only: whatever parts of it are
+/// loaded so far. Its parts are shared, so a library with one more part is
+/// cheap to make.
+#[derive(Clone, Default)]
+pub struct Library {
+    /// The [`Common`] of the `data/` files and of each homebrew file.
+    commons: Vec<Arc<Common>>,
     /// Every source of the homebrew repository, enabled or not; stored apart
     /// from the library.
-    pub homebrew: Vec<homebrew::HomebrewSource>,
-    /// Derived from the entities above, so it is rebuilt rather than
-    /// stored (see [`Library::indexed`]).
+    pub homebrew: Arc<Vec<homebrew::HomebrewSource>>,
+    buckets: Vec<Arc<Bucket>>,
+    /// The positions in `buckets` of the buckets holding the entities of
+    /// each bucket number; `unnumbered` those that may hold any.
+    numbered: HashMap<u16, Vec<usize>>,
+    unnumbered: Vec<usize>,
+    /// What the filter menu offers, merged from the buckets' indexes.
     pub search_index: SearchIndex,
-    /// Where each pinnable entity is, by its pin id; rebuilt like the search
-    /// index.
-    pin_index: HashMap<PinId, (EntityKind, usize)>,
 }
 
 /// One entry of `items-base.json`'s `itemType` array - only the code to
@@ -170,129 +204,28 @@ impl<'a> EntityRef<'a> {
         }
         words
     }
+
+    /// The entity's id, which also names its bucket.
+    pub fn id(&self, kind: EntityKind) -> PinId {
+        PinId::new(kind, self.source(), self.name())
+    }
 }
 
-impl Library {
-    /// The library holding the entities of `parts` (not yet indexed).
-    pub fn from_parts(parts: impl IntoIterator<Item = snapshot::Part>) -> Self {
-        use snapshot::Part;
-        let mut library = Library::default();
-        for part in parts {
-            match part {
-                Part::Monsters(v) => library.monsters.extend(v),
-                Part::Spells(v) => library.spells.extend(v),
-                Part::Items(v) => library.items.extend(v),
-                Part::ItemTypes(v) => library.item_types.extend(v),
-                Part::Classes(v) => library.classes.extend(v),
-                Part::ClassFeatures(v) => library.class_features.extend(v),
-                Part::SubclassFeatures(v) => library.subclass_features.extend(v),
-                Part::Races(v) => library.races.extend(v),
-                Part::Backgrounds(v) => library.backgrounds.extend(v),
-                Part::Feats(v) => library.feats.extend(v),
-                Part::Conditions(v) => library.conditions.extend(v),
-                Part::Objects(v) => library.objects.extend(v),
-                Part::Actions(v) => library.actions.extend(v),
-                Part::Hazards(v) => library.hazards.extend(v),
-                Part::Other(kind, v) => library.other.entry(kind).or_default().extend(v),
-                Part::SpellLookup(v) => library.spell_lookup.extend(v),
-                Part::Books(v) => library.books.extend(v),
-                Part::BookFiles(v) => library.book_files.extend(v),
-            }
-        }
-        library
+/// Moves the entities of `items` into the bucket of each one's id.
+fn split_into<T>(
+    items: Vec<T>,
+    kind: EntityKind,
+    as_ref: impl Fn(&T) -> EntityRef<'_>,
+    buckets: &mut BTreeMap<u16, Entities>,
+    field: impl Fn(&mut Entities) -> &mut Vec<T>,
+) {
+    for item in items {
+        let bucket = as_ref(&item).id(kind).bucket();
+        field(buckets.entry(bucket).or_default()).push(item);
     }
+}
 
-    /// Adds the entities of `other` (a homebrew library) to this one's (not
-    /// yet indexed).
-    pub fn append(&mut self, other: Library) {
-        self.monsters.extend(other.monsters);
-        self.spells.extend(other.spells);
-        self.items.extend(other.items);
-        self.item_types.extend(other.item_types);
-        self.classes.extend(other.classes);
-        self.class_features.extend(other.class_features);
-        self.subclass_features.extend(other.subclass_features);
-        self.races.extend(other.races);
-        self.backgrounds.extend(other.backgrounds);
-        self.feats.extend(other.feats);
-        self.conditions.extend(other.conditions);
-        self.objects.extend(other.objects);
-        self.actions.extend(other.actions);
-        self.hazards.extend(other.hazards);
-        for (kind, others) in other.other {
-            self.other.entry(kind).or_default().extend(others);
-        }
-        self.spell_lookup.extend(other.spell_lookup);
-        self.books.extend(other.books);
-        self.book_files.extend(other.book_files);
-    }
-
-    /// Keeps only the entities of the sources `keep` accepts (by code).
-    pub fn retain_sources(&mut self, keep: impl Fn(&str) -> bool) {
-        self.monsters.retain(|e| keep(&e.source));
-        self.spells.retain(|e| keep(&e.source));
-        self.items.retain(|e| keep(&e.source));
-        self.item_types.retain(|e| keep(&e.source));
-        self.classes.retain(|e| keep(&e.source));
-        self.class_features.retain(|e| keep(&e.source));
-        self.subclass_features.retain(|e| keep(&e.source));
-        self.races.retain(|e| keep(&e.source));
-        self.backgrounds.retain(|e| keep(&e.source));
-        self.feats.retain(|e| keep(&e.source));
-        self.conditions.retain(|e| keep(&e.source));
-        self.objects.retain(|e| keep(&e.source));
-        self.actions.retain(|e| keep(&e.source));
-        self.hazards.retain(|e| keep(&e.source));
-        for others in self.other.values_mut() {
-            others.retain(|e| keep(&e.source));
-        }
-        self.spell_lookup.retain(|source, _| keep(source));
-        self.books.retain(|b| keep(&b.source));
-        self.book_files.retain(|source, _| keep(source));
-    }
-
-    /// Builds the search and pin indexes; every constructor of a usable
-    /// library (parsing, decoding a snapshot) ends with this.
-    pub fn indexed(mut self) -> Self {
-        self.search_index = SearchIndex::build(&self);
-        let mut pin_index = HashMap::new();
-        for kind in EntityKind::all() {
-            for (position, entity) in self.entities_of(kind).enumerate() {
-                pin_index
-                    .entry(PinId::new(kind, entity.source(), entity.name()))
-                    .or_insert((kind, position));
-            }
-        }
-        self.pin_index = pin_index;
-        self
-    }
-
-    /// The entity a pin refers to, if the library has it.
-    pub fn pinned(&self, id: PinId) -> Option<(EntityKind, EntityRef<'_>)> {
-        let (kind, position) = *self.pin_index.get(&id)?;
-        Some((kind, self.entity_at(kind, position)?))
-    }
-
-    /// The entity at `position` in the iteration order of `entities_of(kind)`.
-    pub fn entity_at(&self, kind: EntityKind, position: usize) -> Option<EntityRef<'_>> {
-        Some(match kind {
-            EntityKind::Bestiary => EntityRef::Monster(self.monsters.get(position)?),
-            EntityKind::Spells => EntityRef::Spell(self.spells.get(position)?),
-            EntityKind::Items => EntityRef::Item(self.items.get(position)?),
-            EntityKind::Classes => EntityRef::Class(self.classes.get(position)?),
-            EntityKind::ClassFeatures => EntityRef::Feature(self.class_features.get(position)?),
-            EntityKind::SubclassFeatures => EntityRef::Feature(self.subclass_features.get(position)?),
-            EntityKind::Races => EntityRef::Race(self.races.get(position)?),
-            EntityKind::Backgrounds => EntityRef::Background(self.backgrounds.get(position)?),
-            EntityKind::Feats => EntityRef::Feat(self.feats.get(position)?),
-            EntityKind::Conditions => EntityRef::Condition(self.conditions.get(position)?),
-            EntityKind::Objects => EntityRef::Object(self.objects.get(position)?),
-            EntityKind::Actions => EntityRef::Action(self.actions.get(position)?),
-            EntityKind::Hazards => EntityRef::Hazard(self.hazards.get(position)?),
-            other => EntityRef::Other(other, self.other.get(&other)?.get(position)?),
-        })
-    }
-
+impl Entities {
     pub fn entities_of(&self, kind: EntityKind) -> Box<dyn Iterator<Item = EntityRef<'_>> + '_> {
         match kind {
             EntityKind::Bestiary => Box::new(self.monsters.iter().map(EntityRef::Monster)),
@@ -318,16 +251,323 @@ impl Library {
         }
     }
 
+    /// The entity at `position` in the iteration order of `entities_of(kind)`.
+    pub fn entity_at(&self, kind: EntityKind, position: usize) -> Option<EntityRef<'_>> {
+        Some(match kind {
+            EntityKind::Bestiary => EntityRef::Monster(self.monsters.get(position)?),
+            EntityKind::Spells => EntityRef::Spell(self.spells.get(position)?),
+            EntityKind::Items => EntityRef::Item(self.items.get(position)?),
+            EntityKind::Classes => EntityRef::Class(self.classes.get(position)?),
+            EntityKind::ClassFeatures => EntityRef::Feature(self.class_features.get(position)?),
+            EntityKind::SubclassFeatures => EntityRef::Feature(self.subclass_features.get(position)?),
+            EntityKind::Races => EntityRef::Race(self.races.get(position)?),
+            EntityKind::Backgrounds => EntityRef::Background(self.backgrounds.get(position)?),
+            EntityKind::Feats => EntityRef::Feat(self.feats.get(position)?),
+            EntityKind::Conditions => EntityRef::Condition(self.conditions.get(position)?),
+            EntityKind::Objects => EntityRef::Object(self.objects.get(position)?),
+            EntityKind::Actions => EntityRef::Action(self.actions.get(position)?),
+            EntityKind::Hazards => EntityRef::Hazard(self.hazards.get(position)?),
+            other => EntityRef::Other(other, self.other.get(&other)?.get(position)?),
+        })
+    }
+
+    /// Adds the entities of `other` to these.
+    pub fn append(&mut self, other: Entities) {
+        self.monsters.extend(other.monsters);
+        self.spells.extend(other.spells);
+        self.items.extend(other.items);
+        self.classes.extend(other.classes);
+        self.class_features.extend(other.class_features);
+        self.subclass_features.extend(other.subclass_features);
+        self.races.extend(other.races);
+        self.backgrounds.extend(other.backgrounds);
+        self.feats.extend(other.feats);
+        self.conditions.extend(other.conditions);
+        self.objects.extend(other.objects);
+        self.actions.extend(other.actions);
+        self.hazards.extend(other.hazards);
+        for (kind, others) in other.other {
+            self.other.entry(kind).or_default().extend(others);
+        }
+    }
+
+    /// Keeps only the entities of the sources `keep` accepts (by code).
+    pub fn retain_sources(&mut self, keep: impl Fn(&str) -> bool) {
+        self.monsters.retain(|e| keep(&e.source));
+        self.spells.retain(|e| keep(&e.source));
+        self.items.retain(|e| keep(&e.source));
+        self.classes.retain(|e| keep(&e.source));
+        self.class_features.retain(|e| keep(&e.source));
+        self.subclass_features.retain(|e| keep(&e.source));
+        self.races.retain(|e| keep(&e.source));
+        self.backgrounds.retain(|e| keep(&e.source));
+        self.feats.retain(|e| keep(&e.source));
+        self.conditions.retain(|e| keep(&e.source));
+        self.objects.retain(|e| keep(&e.source));
+        self.actions.retain(|e| keep(&e.source));
+        self.hazards.retain(|e| keep(&e.source));
+        for others in self.other.values_mut() {
+            others.retain(|e| keep(&e.source));
+        }
+    }
+
+    /// The entities split into the [`BUCKETS`] buckets of their ids (only
+    /// those that hold any).
+    pub fn split(self) -> BTreeMap<u16, Entities> {
+        let mut out = BTreeMap::new();
+        split_into(
+            self.monsters,
+            EntityKind::Bestiary,
+            |e| EntityRef::Monster(e),
+            &mut out,
+            |e| &mut e.monsters,
+        );
+        split_into(
+            self.spells,
+            EntityKind::Spells,
+            |e| EntityRef::Spell(e),
+            &mut out,
+            |e| &mut e.spells,
+        );
+        split_into(
+            self.items,
+            EntityKind::Items,
+            |e| EntityRef::Item(e),
+            &mut out,
+            |e| &mut e.items,
+        );
+        split_into(
+            self.classes,
+            EntityKind::Classes,
+            |e| EntityRef::Class(e),
+            &mut out,
+            |e| &mut e.classes,
+        );
+        split_into(
+            self.class_features,
+            EntityKind::ClassFeatures,
+            |e| EntityRef::Feature(e),
+            &mut out,
+            |e| &mut e.class_features,
+        );
+        split_into(
+            self.subclass_features,
+            EntityKind::SubclassFeatures,
+            |e| EntityRef::Feature(e),
+            &mut out,
+            |e| &mut e.subclass_features,
+        );
+        split_into(
+            self.races,
+            EntityKind::Races,
+            |e| EntityRef::Race(e),
+            &mut out,
+            |e| &mut e.races,
+        );
+        split_into(
+            self.backgrounds,
+            EntityKind::Backgrounds,
+            |e| EntityRef::Background(e),
+            &mut out,
+            |e| &mut e.backgrounds,
+        );
+        split_into(
+            self.feats,
+            EntityKind::Feats,
+            |e| EntityRef::Feat(e),
+            &mut out,
+            |e| &mut e.feats,
+        );
+        split_into(
+            self.conditions,
+            EntityKind::Conditions,
+            |e| EntityRef::Condition(e),
+            &mut out,
+            |e| &mut e.conditions,
+        );
+        split_into(
+            self.objects,
+            EntityKind::Objects,
+            |e| EntityRef::Object(e),
+            &mut out,
+            |e| &mut e.objects,
+        );
+        split_into(
+            self.actions,
+            EntityKind::Actions,
+            |e| EntityRef::Action(e),
+            &mut out,
+            |e| &mut e.actions,
+        );
+        split_into(
+            self.hazards,
+            EntityKind::Hazards,
+            |e| EntityRef::Hazard(e),
+            &mut out,
+            |e| &mut e.hazards,
+        );
+        for (kind, others) in self.other {
+            split_into(
+                others,
+                kind,
+                |o| EntityRef::Other(kind, o),
+                &mut out,
+                |e| e.other.entry(kind).or_default(),
+            );
+        }
+        out
+    }
+}
+
+impl Common {
+    pub fn is_empty(&self) -> bool {
+        self.item_types.is_empty()
+            && self.spell_lookup.is_empty()
+            && self.books.is_empty()
+            && self.book_files.is_empty()
+    }
+
+    /// Adds what `other` holds to this.
+    pub fn append(&mut self, other: Common) {
+        self.item_types.extend(other.item_types);
+        self.spell_lookup.extend(other.spell_lookup);
+        self.books.extend(other.books);
+        self.book_files.extend(other.book_files);
+    }
+
+    /// Keeps only what belongs to the sources `keep` accepts (by code).
+    pub fn retain_sources(&mut self, keep: impl Fn(&str) -> bool) {
+        self.item_types.retain(|e| keep(&e.source));
+        self.spell_lookup.retain(|source, _| keep(source));
+        self.books.retain(|b| keep(&b.source));
+        self.book_files.retain(|source, _| keep(source));
+    }
+}
+
+impl Library {
+    /// The library of the given parts: `buckets` with the bucket number of
+    /// the entities each holds, or `None` for one that may hold any.
+    pub fn new(
+        commons: Vec<Arc<Common>>,
+        homebrew: Arc<Vec<homebrew::HomebrewSource>>,
+        buckets: Vec<(Option<u16>, Arc<Bucket>)>,
+    ) -> Self {
+        let mut numbered: HashMap<u16, Vec<usize>> = HashMap::new();
+        let mut unnumbered = Vec::new();
+        for (position, (number, _)) in buckets.iter().enumerate() {
+            match number {
+                Some(number) => numbered.entry(*number).or_default().push(position),
+                None => unnumbered.push(position),
+            }
+        }
+        let buckets: Vec<Arc<Bucket>> = buckets.into_iter().map(|(_, bucket)| bucket).collect();
+        let search_index = SearchIndex::merge(buckets.iter().map(|b| &b.index));
+        Library {
+            commons,
+            homebrew,
+            buckets,
+            numbered,
+            unnumbered,
+            search_index,
+        }
+    }
+
+    /// The library of everything `common` and `entities` hold, in one
+    /// bucket.
+    #[cfg(test)]
+    pub fn whole(common: Common, entities: Entities) -> Self {
+        let bucket = Arc::new(Bucket::new(entities, &common.spell_lookup));
+        Library::new(vec![Arc::new(common)], Arc::default(), vec![(None, bucket)])
+    }
+
+    /// The [`Common`] parts of the library.
+    #[cfg(test)]
+    pub fn commons(&self) -> &[Arc<Common>] {
+        &self.commons
+    }
+
+    /// Every part of the library, in order.
+    pub fn buckets(&self) -> &[Arc<Bucket>] {
+        &self.buckets
+    }
+
+    /// The buckets that may hold the entity with the given id.
+    fn candidates(&self, id: PinId) -> impl Iterator<Item = &Bucket> {
+        let numbered = self.numbered.get(&id.bucket()).into_iter().flatten();
+        numbered.chain(&self.unnumbered).map(|i| &*self.buckets[*i])
+    }
+
+    /// The entity a pin refers to, if the library has it.
+    pub fn pinned(&self, id: PinId) -> Option<(EntityKind, EntityRef<'_>)> {
+        self.candidates(id).find_map(|bucket| {
+            let (kind, position) = *bucket.index.ids.get(&id)?;
+            Some((kind, bucket.entities.entity_at(kind, position)?))
+        })
+    }
+
+    pub fn entities_of(&self, kind: EntityKind) -> impl Iterator<Item = EntityRef<'_>> {
+        self.buckets.iter().flat_map(move |b| b.entities.entities_of(kind))
+    }
+
+    pub fn class_features(&self) -> impl Iterator<Item = &ClassFeature> {
+        self.buckets.iter().flat_map(|b| &b.entities.class_features)
+    }
+
+    pub fn subclass_features(&self) -> impl Iterator<Item = &ClassFeature> {
+        self.buckets.iter().flat_map(|b| &b.entities.subclass_features)
+    }
+
+    pub fn item_types(&self) -> impl Iterator<Item = &ItemType> {
+        self.commons.iter().flat_map(|c| &c.item_types)
+    }
+
+    pub fn books(&self) -> impl Iterator<Item = &BookMeta> {
+        self.commons.iter().flat_map(|c| &c.books)
+    }
+
+    /// Who can cast the spell `name` of `source`, from the spell source
+    /// lookup.
+    pub fn spell_sources(&self, source: &str, name: &str) -> Option<&Value> {
+        let (source, name) = (source.to_lowercase(), name.to_lowercase());
+        self.commons
+            .iter()
+            .find_map(|c| c.spell_lookup.get(&source)?.get(&name))
+    }
+
+    /// The cache key of the file the text of the book of `source` is in.
+    pub fn book_file(&self, source: &str) -> Option<&str> {
+        let source = source.to_lowercase();
+        self.commons
+            .iter()
+            .find_map(|c| c.book_files.get(&source))
+            .map(String::as_str)
+    }
+
     /// Case-insensitive lookup, used both to resolve routes and to resolve
     /// `{@tag name|source}` markup - 5etools authors write these names
     /// casually (e.g. `{@creature air elemental}`), unlike routes which
     /// come from an exact name already in hand. `source` is matched
     /// case-insensitively too, and ignored (searching all sources) when
     /// absent - a reasonable simplification of 5etools' more elaborate
-    /// default-source rules.
+    /// default-source rules. With a source, only the buckets its id names
+    /// are looked in.
     pub fn find_ci(&self, kind: EntityKind, source: Option<&str>, name: &str) -> Option<EntityRef<'_>> {
-        self.entities_of(kind)
-            .find(|e| e.name().eq_ignore_ascii_case(name) && source.is_none_or(|s| e.source().eq_ignore_ascii_case(s)))
+        let matches = |e: &EntityRef| {
+            e.name().eq_ignore_ascii_case(name) && source.is_none_or(|s| e.source().eq_ignore_ascii_case(s))
+        };
+        let Some(source) = source else {
+            return self.entities_of(kind).find(matches);
+        };
+        let id = PinId::new(kind, source, name);
+        if let Some((found, entity)) = self.pinned(id) {
+            if found == kind && matches(&entity) {
+                return Some(entity);
+            }
+        }
+        // Another entity with the same id took its place in the index.
+        self.candidates(id)
+            .flat_map(|b| b.entities.entities_of(kind))
+            .find(matches)
     }
 
     /// [`Self::find_ci`] for link markup: with no explicit `source`, a match
@@ -341,11 +581,12 @@ impl Library {
         name: &str,
         shown: impl Fn(&str) -> bool,
     ) -> Option<EntityRef<'_>> {
-        let mut matches = self.entities_of(kind).filter(|e| {
-            e.name().eq_ignore_ascii_case(name) && source.is_none_or(|s| e.source().eq_ignore_ascii_case(s))
-        });
+        if source.is_some() {
+            return self.find_ci(kind, source, name);
+        }
+        let mut matches = self.entities_of(kind).filter(|e| e.name().eq_ignore_ascii_case(name));
         let first = matches.next()?;
-        if source.is_some() || shown(first.source()) {
+        if shown(first.source()) {
             return Some(first);
         }
         Some(matches.find(|e| shown(e.source())).unwrap_or(first))
@@ -353,16 +594,22 @@ impl Library {
 
     /// The book printed under `source`.
     pub fn book(&self, source: &str) -> Option<&Other> {
-        self.other
-            .get(&EntityKind::Books)?
-            .iter()
+        let id = self
+            .books()
             .find(|b| b.source.eq_ignore_ascii_case(source))
+            .map(|b| PinId::new(EntityKind::Books, &b.source, &b.name));
+        if let Some(EntityRef::Other(_, book)) = id.and_then(|id| self.pinned(id)).map(|(_, e)| e) {
+            return Some(book);
+        }
+        self.entities_of(EntityKind::Books).find_map(|e| match e {
+            EntityRef::Other(_, book) if book.source.eq_ignore_ascii_case(source) => Some(book),
+            _ => None,
+        })
     }
 
     /// The full title of a source code, where known - for the source tag's tooltip.
     pub fn source_full_name(&self, code: &str) -> Option<&str> {
-        self.books
-            .iter()
+        self.books()
             .find(|b| b.source.eq_ignore_ascii_case(code))
             .map(|b| b.name.as_str())
             .or_else(|| {
@@ -408,146 +655,6 @@ pub fn ruleset_excluded_sources(use_2024: bool) -> &'static [&'static str] {
     }
 }
 
-/// Whether a newer commit of the tracked 5etools-src branch is available
-/// than what's cached locally. Used to decide whether to show the update
-/// icon button.
-pub async fn update_available() -> Result<bool, String> {
-    let stored = sync::stored_sha().await?;
-    let remote = sync::remote_sha().await?;
-    Ok(stored.as_deref() != Some(remote.as_str()))
-}
-
-/// Loads the library with the `enabled` homebrew sources (lowercased codes):
-/// if no data is cached yet, downloads the full `data/` tree and the
-/// homebrew index first, and downloads the homebrew files that are missing
-/// (reporting progress); then loads the cached library snapshot, preparing
-/// (parsing and saving) it first when there is none for this data, homebrew
-/// and build. With `first`, the parts of the snapshot a page showing an
-/// entity of that kind needs are decoded first and handed to `publish` as
-/// a library of their own (see [`snapshot::load`]). It doesn't check for
-/// updates - that's a separate, explicit action (see [`update_available`]
-/// and [`resync_and_reload`]).
-pub async fn load_library(
-    enabled: BTreeSet<String>,
-    mut progress: Signal<String>,
-    first: Option<EntityKind>,
-    publish: impl FnMut(Library),
-) -> Result<Library, String> {
-    let stored = sync::stored_sha().await?;
-    let sha = match stored {
-        Some(sha) if sync::cached_file_count().await? > 0 => sha,
-        _ => {
-            progress.set("Checking for updates...".to_string());
-            let sha = sync::remote_sha().await?;
-            sync::sync_files(&sha, progress).await?;
-            sha
-        }
-    };
-    let index = match homebrew::stored_index().await? {
-        Some(index) => index,
-        None => {
-            progress.set("Fetching the homebrew index...".to_string());
-            homebrew::sync_index().await?
-        }
-    };
-    finish_loading(&sha, index, enabled, progress, first, publish).await
-}
-
-/// Downloads what changed in the latest `data/` tree, the homebrew index and
-/// the enabled homebrew sources, and prepares the library from them - the
-/// action behind the update icon button.
-pub async fn resync_and_reload(enabled: BTreeSet<String>, mut progress: Signal<String>) -> Result<Library, String> {
-    progress.set("Checking for updates...".to_string());
-    let sha = sync::remote_sha().await?;
-    sync::sync_files(&sha, progress).await?;
-    progress.set("Fetching the homebrew index...".to_string());
-    let index = homebrew::sync_index().await?;
-    finish_loading(&sha, index, enabled, progress, None, |_| {}).await
-}
-
-/// Brings the homebrew files in line with `enabled`, then loads the
-/// libraries of the `data/` files and of the homebrew from their snapshots
-/// (see [`load_library`] for `first` and `publish`), preparing each when
-/// there is none for this data, homebrew and build, and joins them.
-async fn finish_loading(
-    sha: &str,
-    index: Vec<homebrew::HomebrewSource>,
-    enabled: BTreeSet<String>,
-    mut progress: Signal<String>,
-    first: Option<EntityKind>,
-    mut publish: impl FnMut(Library),
-) -> Result<Library, String> {
-    homebrew::sync_files(&index, &enabled, progress).await?;
-    let brew = homebrew_library(sha, enabled, progress).await?;
-    progress.set("Loading library...".to_string());
-    let joined = |mut library: Library, brew: Library| {
-        library.append(brew);
-        library.homebrew = index.clone();
-        library.indexed()
-    };
-    let early = |library: Library| publish(joined(library, brew.clone()));
-    let library = match snapshot::load(&snapshot::OFFICIAL, sha, first, early).await? {
-        Some(library) => library,
-        None => {
-            let library = loader::parse_library(progress).await?;
-            progress.set("Caching the prepared library...".to_string());
-            // The snapshot only speeds up later starts, so failing to save it
-            // (e.g. storage quota) must not fail this one.
-            let _ = snapshot::save(&snapshot::OFFICIAL, &library, sha).await;
-            library
-        }
-    };
-    Ok(joined(library, brew))
-}
-
-/// The library of the `enabled` homebrew sources (lowercased codes), from
-/// its snapshot, or parsed (and saved) when there is none for this data,
-/// homebrew and build. Its files must be cached (see
-/// [`homebrew::sync_files`]).
-async fn homebrew_library(
-    sha: &str,
-    enabled: BTreeSet<String>,
-    mut progress: Signal<String>,
-) -> Result<Library, String> {
-    if enabled.is_empty() {
-        return Ok(Library::default());
-    }
-    let mut hasher = DefaultHasher::new();
-    enabled.hash(&mut hasher);
-    let mut files: Vec<(String, u64)> = homebrew::stored_files().await?.into_iter().collect();
-    files.sort();
-    files.hash(&mut hasher);
-    let key = format!("{sha}:{:x}", hasher.finish());
-    if let Some(library) = snapshot::load(&snapshot::HOMEBREW, &key, None, |_| {}).await? {
-        return Ok(library);
-    }
-    let library = loader::parse_homebrew(enabled, progress).await?;
-    progress.set("Caching the prepared homebrew...".to_string());
-    let _ = snapshot::save(&snapshot::HOMEBREW, &library, &key).await;
-    Ok(library)
-}
-
-/// `current` with the `enabled` homebrew sources (lowercased codes) in
-/// place of those it has: downloads the files that are missing and loads
-/// the homebrew's library (see [`homebrew_library`]), leaving the library
-/// of the `data/` files as it is.
-pub async fn reload_homebrew(
-    current: &Library,
-    enabled: BTreeSet<String>,
-    mut progress: Signal<String>,
-) -> Result<Library, String> {
-    let sha = sync::stored_sha().await?.ok_or("no data is cached")?;
-    homebrew::sync_files(&current.homebrew, &enabled, progress).await?;
-    let brew = homebrew_library(&sha, enabled, progress).await?;
-    progress.set("Loading library...".to_string());
-    pause().await;
-    let codes: HashSet<String> = current.homebrew.iter().map(|s| s.code.to_lowercase()).collect();
-    let mut library = current.clone();
-    library.retain_sources(|code| !codes.contains(&code.to_lowercase()));
-    library.append(brew);
-    Ok(library.indexed())
-}
-
 /// Lets the page handle what happened during a long task. A message to
 /// itself rather than a timeout, which a browser delays to a second in a
 /// tab in the background (a link opened in a new tab, say).
@@ -555,6 +662,16 @@ pub(crate) async fn pause() {
     let message =
         "new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); })";
     if let Ok(promise) = js_sys::eval(message) {
+        let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await;
+    }
+}
+
+/// Lets the page render a frame and handle what that brings about (a card
+/// scrolled into view builds its body), or waits a moment where no frame
+/// comes (a tab in the background).
+pub(crate) async fn settle() {
+    let frame = "new Promise(r => { requestAnimationFrame(() => setTimeout(r, 0)); setTimeout(r, 100); })";
+    if let Ok(promise) = js_sys::eval(frame) {
         let _ = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)).await;
     }
 }

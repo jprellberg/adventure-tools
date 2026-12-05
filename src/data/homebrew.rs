@@ -2,9 +2,9 @@
 //! source it has, and the files of the enabled ones, cached next to the
 //! `data/` files under [`PREFIX`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use dioxus::prelude::{Signal, WritableExt};
+use super::load::Progress;
 use futures::stream::{self, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -123,18 +123,19 @@ pub async fn stored_index() -> Result<Option<Vec<HomebrewSource>>, String> {
 pub async fn sync_files(
     index: &[HomebrewSource],
     enabled: &BTreeSet<String>,
-    mut progress: Signal<String>,
+    mut progress: Progress,
 ) -> Result<(), String> {
     let mut wanted: HashMap<&str, u64> = HashMap::new();
     for source in index.iter().filter(|s| enabled.contains(&s.code.to_lowercase())) {
         wanted.insert(&source.path, source.modified);
     }
     let known = stored_files().await?;
-    let removed: Vec<String> = known
+    let stale: Vec<String> = known
         .keys()
         .filter(|p| !wanted.contains_key(p.as_str()))
-        .map(|p| format!("{PREFIX}{p}"))
+        .cloned()
         .collect();
+    let removed: Vec<String> = stale.iter().map(|p| format!("{PREFIX}{p}")).collect();
     let changed: Vec<&str> = wanted
         .iter()
         .filter(|(path, modified)| known.get(**path) != Some(*modified))
@@ -145,14 +146,19 @@ pub async fn sync_files(
     }
     let total = changed.len();
     let fetches = changed.iter().enumerate().map(|(i, path)| async move {
-        progress.set(format!("Downloading homebrew ({}/{total}): {path}", i + 1));
+        let mut progress = progress;
+        progress.report(
+            format!("Downloading homebrew ({}/{total}): {path}", i + 1),
+            i as f64 / total as f64,
+        );
         Ok::<_, String>((format!("{PREFIX}{path}"), fetch_text(path).await?))
     });
     let results: Vec<Result<(String, String), String>> =
         stream::iter(fetches).buffer_unordered(CONCURRENCY).collect().await;
     let downloaded = results.into_iter().collect::<Result<Vec<_>, _>>()?;
-    progress.set("Saving to local cache...".to_string());
+    progress.report("Saving the homebrew…", 1.0);
     db::write_many(db::STORE_FILES, downloaded, removed).await?;
+    super::snapshot::remove_homebrew(stale).await?;
     let text = serde_json::to_string(&wanted).map_err(|e| e.to_string())?;
     db::put(db::STORE_META, KEY_FILES, &text).await
 }
@@ -163,4 +169,21 @@ pub async fn stored_files() -> Result<HashMap<String, u64>, String> {
         .await?
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default())
+}
+
+/// The files the `enabled` sources (lowercased codes) are in, each with
+/// the version of it in `index` and the enabled sources (lowercased) it
+/// holds.
+pub fn wanted_files(index: &[HomebrewSource], enabled: &BTreeSet<String>) -> BTreeMap<String, (u64, BTreeSet<String>)> {
+    let mut files: BTreeMap<String, (u64, BTreeSet<String>)> = BTreeMap::new();
+    for source in index {
+        let code = source.code.to_lowercase();
+        if enabled.contains(&code) {
+            let file = files
+                .entry(source.path.clone())
+                .or_insert((source.modified, BTreeSet::new()));
+            file.1.insert(code);
+        }
+    }
+    files
 }

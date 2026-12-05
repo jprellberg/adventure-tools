@@ -80,11 +80,10 @@ fn item_type_name(lib: &Library, code: &str) -> String {
         Some((a, s)) => (a, Some(s)),
         None => (code, None),
     };
-    lib.item_types
-        .iter()
+    lib.item_types()
         .filter(|t| t.abbreviation == abbr)
         .find(|t| source.is_none_or(|s| t.source.eq_ignore_ascii_case(s)))
-        .or_else(|| lib.item_types.iter().find(|t| t.abbreviation == abbr))
+        .or_else(|| lib.item_types().find(|t| t.abbreviation == abbr))
         .map(|t| t.name.to_lowercase())
         .unwrap_or_else(|| abbr.to_lowercase())
 }
